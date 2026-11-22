@@ -10,6 +10,7 @@ Hệ thống phân tích cảm xúc theo khía cạnh (Aspect-Based Sentiment An
 phobert-absa-local/
 ├── backend/
 │   ├── app.py             # FastAPI backend server
+│   ├── spam_filter.py     # Quy tắc và bộ lọc spam
 │   ├── test_api.py        # Test suite kiểm thử tự động
 │   └── requirements.txt   # Danh sách thư viện Python
 ├── frontend/
@@ -59,6 +60,7 @@ python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload
 
 - **Swagger API Documentation:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 - **Kiểm tra Health:** [http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
+- Model lọc spam trong `model/spam_filter.joblib` được nạp một lần khi server khởi động.
 
 ### Chạy bộ kiểm thử tự động (Test Suite)
 
@@ -150,6 +152,19 @@ Phân tích cảm xúc theo khía cạnh được chọn.
   "note": "Kết quả chỉ đánh giá các khía cạnh được chọn; không xác định khía cạnh có được nhắc đến hay không."
 }
 ```
+
+### 4. `POST /api/analyze/batch`
+Phân tích tối đa 200 bình luận trong một request. Bình luận spam được tách khỏi `results` và tổng hợp trong `spam_comments`, `spam_count`, `spam_ratio`; chỉ bình luận sạch được đưa vào PhoBERT.
+
+**Request Body:**
+```json
+{
+  "comments": ["Camera chụp ảnh đẹp.", "Mua ngay, liên hệ: 0912345678"],
+  "aspects": ["CAMERA"]
+}
+```
+
+Đầu vào không có bình luận hoặc chứa bình luận rỗng trả về HTTP 400; danh sách vượt quá 200 bình luận bị từ chối.
 
 ---
 

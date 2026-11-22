@@ -6,3 +6,5 @@ sentencepiece>=0.2,<1
 pydantic>=2,<3
 accelerate>=0.26.0
 protobuf>=4.25
+scikit-learn>=1.0
+joblib>=1.3

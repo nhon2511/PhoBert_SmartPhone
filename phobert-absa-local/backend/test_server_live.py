@@ -70,8 +70,8 @@ def run_live_test():
             assert status == 200
             assert len(body["results"]) == 2
 
-        # 4. Test POST /api/analyze với lỗi 422
-        print("\n--- Testing HTTP POST /api/analyze 422 Validation Error ---")
+        # 4. Test POST /api/analyze với lỗi 400
+        print("\n--- Testing HTTP POST /api/analyze 400 Empty Comment ---")
         payload_err = json.dumps({
             "comment": "   ",
             "aspects": ["CAMERA"]
@@ -83,10 +83,10 @@ def run_live_test():
         )
         try:
             urllib.request.urlopen(req_err, timeout=5)
-            assert False, "Should have returned 422"
+            assert False, "Should have returned 400"
         except urllib.error.HTTPError as e:
             print(f"Expected HTTP Error: {e.code}, Detail: {e.read().decode('utf-8')}")
-            assert e.code == 422
+            assert e.code == 400
 
         print("\n>>> LIVE SERVER HTTP TESTS PASSED! <<<")
 

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 import logging
@@ -9,6 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+from .spam_filter import SpamFilter
+
 # Thiết lập logging
 logging.basicConfig(
     level=logging.INFO,
@@ -19,11 +22,19 @@ logger = logging.getLogger('phobert_absa')
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path(os.getenv('MODEL_DIR', str(ROOT / 'model')))
 MAX_LENGTH = 128
+PREDICTION_BATCH_SIZE = 16
 ASPECTS = ['GENERAL', 'PERFORMANCE', 'BATTERY', 'FEATURES', 'CAMERA',
            'PRICE', 'SER&ACC', 'DESIGN', 'SCREEN', 'STORAGE']
 LABELS = {0: 'Negative', 1: 'Neutral', 2: 'Positive'}
 
-app = FastAPI(title='PhoBERT Smartphone ABSA', version='1.0.0')
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.spam_filter = get_spam_filter()
+    yield
+
+
+app = FastAPI(title='PhoBERT Smartphone ABSA', version='1.0.0', lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -33,8 +44,16 @@ app.add_middleware(
 )
 
 class AnalyzeRequest(BaseModel):
-    comment: str = Field(min_length=1, max_length=10000)
+    comment: str = Field(max_length=10000)
     aspects: list[str] = Field(min_length=1, max_length=10)
+
+class BatchAnalyzeRequest(BaseModel):
+    comments: list[str] = Field(max_length=200)
+    aspects: list[str] = Field(min_length=1, max_length=10)
+
+@lru_cache(maxsize=1)
+def get_spam_filter():
+    return SpamFilter(MODEL_DIR / 'spam_filter.joblib')
 
 @lru_cache(maxsize=1)
 def get_model():
@@ -94,20 +113,17 @@ def health(preload: bool = Query(default=False, description='Tự động nạp 
 def aspects():
     return {'aspects': ASPECTS}
 
-@app.post('/api/analyze')
-def analyze(req: AnalyzeRequest):
-    cleaned_comment = req.comment.strip()
-    if not cleaned_comment:
-        raise HTTPException(status_code=422, detail='Nội dung bình luận không được để trống.')
-
-    chosen = list(dict.fromkeys(req.aspects))
+def validate_aspects(aspects: list[str]) -> list[str]:
+    chosen = list(dict.fromkeys(aspects))
     if not chosen:
         raise HTTPException(status_code=422, detail='Vui lòng chọn ít nhất một khía cạnh cần phân tích.')
 
-    invalid = [a for a in chosen if a not in ASPECTS]
+    invalid = [aspect for aspect in chosen if aspect not in ASPECTS]
     if invalid:
         raise HTTPException(status_code=422, detail=f'Khía cạnh không hợp lệ: {invalid}')
+    return chosen
 
+def predict_comments(comments: list[str], chosen: list[str]) -> list[list[dict]]:
     try:
         tokenizer, model, device = get_model()
     except Exception as e:
@@ -118,37 +134,111 @@ def analyze(req: AnalyzeRequest):
         ) from e
 
     try:
-        texts = [f'[ASPECT] {aspect} [TEXT] {cleaned_comment}' for aspect in chosen]
-        tokens = tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=MAX_LENGTH,
-            return_tensors='pt'
-        )
-        tokens = {key: value.to(device) for key, value in tokens.items()}
-        
-        with torch.inference_mode():
-            logits = model(**tokens).logits
-            probabilities = torch.softmax(logits, dim=-1).cpu().tolist()
+        comment_results = []
+        for start in range(0, len(comments), PREDICTION_BATCH_SIZE):
+            batch_comments = comments[start:start + PREDICTION_BATCH_SIZE]
+            texts = [
+                f'[ASPECT] {aspect} [TEXT] {comment}'
+                for comment in batch_comments
+                for aspect in chosen
+            ]
+            tokens = tokenizer(
+                texts,
+                padding=True,
+                truncation=True,
+                max_length=MAX_LENGTH,
+                return_tensors='pt'
+            )
+            tokens = {key: value.to(device) for key, value in tokens.items()}
 
-        results = []
-        for aspect, probs in zip(chosen, probabilities):
-            idx = max(range(3), key=lambda i: probs[i])
-            results.append({
-                'aspect': aspect,
-                'sentiment': LABELS[idx],
-                'confidence': round(probs[idx], 4),
-                'scores': {LABELS[i]: round(probs[i], 4) for i in range(3)},
-            })
-        return {
-            'comment': req.comment,
-            'results': results,
-            'note': 'Kết quả chỉ đánh giá các khía cạnh được chọn; không xác định khía cạnh có được nhắc đến hay không.'
-        }
+            with torch.inference_mode():
+                logits = model(**tokens).logits
+                probabilities = torch.softmax(logits, dim=-1).cpu().tolist()
+
+            for comment_index in range(len(batch_comments)):
+                results = []
+                offset = comment_index * len(chosen)
+                for aspect, probs in zip(chosen, probabilities[offset:offset + len(chosen)]):
+                    idx = max(range(3), key=lambda i: probs[i])
+                    results.append({
+                        'aspect': aspect,
+                        'sentiment': LABELS[idx],
+                        'confidence': round(probs[idx], 4),
+                        'scores': {LABELS[i]: round(probs[i], 4) for i in range(3)},
+                    })
+                comment_results.append(results)
+        return comment_results
     except Exception as e:
         logger.exception('Lỗi trong quá trình suy luận mô hình: %s', e)
         raise HTTPException(
             status_code=500,
             detail='Đã xảy ra lỗi nội bộ trong quá trình phân tích bình luận.'
         ) from e
+
+@app.post('/api/analyze')
+def analyze(req: AnalyzeRequest):
+    cleaned_comment = req.comment.strip()
+    if not cleaned_comment:
+        raise HTTPException(status_code=400, detail='Nội dung bình luận không được để trống.')
+
+    try:
+        if get_spam_filter().is_spam(cleaned_comment):
+            return {
+                'comment': req.comment,
+                'is_spam': True,
+                'reason': 'Bình luận bị bộ lọc spam đánh dấu.',
+            }
+    except Exception as e:
+        logger.exception('Lỗi khi kiểm tra spam: %s', e)
+        raise HTTPException(
+            status_code=500,
+            detail='Đã xảy ra lỗi nội bộ trong quá trình kiểm tra spam.'
+        ) from e
+
+    chosen = validate_aspects(req.aspects)
+    results = predict_comments([cleaned_comment], chosen)[0]
+    return {
+        'comment': req.comment,
+        'results': results,
+        'note': 'Kết quả chỉ đánh giá các khía cạnh được chọn; không xác định khía cạnh có được nhắc đến hay không.'
+    }
+
+@app.post('/api/analyze/batch')
+def analyze_batch(req: BatchAnalyzeRequest):
+    if not req.comments or any(not comment.strip() for comment in req.comments):
+        raise HTTPException(status_code=400, detail='Danh sách bình luận không được để trống.')
+
+    chosen = validate_aspects(req.aspects)
+    clean_comments = []
+    spam_comments = []
+    try:
+        spam_filter = get_spam_filter()
+        for comment in req.comments:
+            if spam_filter.is_spam(comment.strip()):
+                spam_comments.append({
+                    'comment': comment,
+                    'reason': 'Bình luận bị bộ lọc spam đánh dấu.',
+                })
+            else:
+                clean_comments.append((comment, comment.strip()))
+    except Exception as e:
+        logger.exception('Lỗi khi kiểm tra spam trong batch: %s', e)
+        raise HTTPException(
+            status_code=500,
+            detail='Đã xảy ra lỗi nội bộ trong quá trình kiểm tra spam.'
+        ) from e
+
+    clean_results = predict_comments(
+        [cleaned for _, cleaned in clean_comments],
+        chosen
+    ) if clean_comments else []
+    return {
+        'total_comments': len(req.comments),
+        'spam_count': len(spam_comments),
+        'spam_ratio': round(len(spam_comments) / len(req.comments), 4),
+        'spam_comments': spam_comments,
+        'results': [
+            {'comment': original, 'results': results}
+            for (original, _), results in zip(clean_comments, clean_results)
+        ],
+    }
