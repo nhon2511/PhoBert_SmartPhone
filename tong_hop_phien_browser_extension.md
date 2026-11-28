@@ -36,6 +36,11 @@ Xây dựng extension Chrome Manifest V3 bằng Vite, React và TypeScript để
 
 - Tạo `extension/src/content/injector.ts`: tự nhận diện trang chi tiết TGDĐ/CellphoneS, gắn widget dưới tiêu đề sản phẩm trong Shadow DOM và đợi DOM nếu phần tiêu đề được render trễ.
 - Trì hoãn lần chèn đầu 800 ms để tránh can thiệp sớm vào quá trình hydrate; giữ `MutationObserver` hoạt động và gắn lại sau 400 ms nếu React của trang xóa widget khi render lại.
+- Đã tái cấu trúc widget thành Floating Edge Dock + Shadow DOM Drawer: host gắn trực tiếp vào `document.documentElement`, theo dõi URL SPA bằng `popstate` và interval, không còn phụ thuộc vị trí `<h1>` hoặc `MutationObserver` DOM.
+- Scraper đã được thay bằng pipeline site-agnostic gồm selection override, JSON-LD, heuristic vùng review/card lặp và fetch nền trang review khi dữ liệu tại chỗ ít hơn năm review.
+- Thêm dò bottom-up toàn trang để tìm card review từ tín hiệu như “đã mua”, “hữu ích”, thời gian và cụm sao; việc thiếu tiêu đề vùng review không còn làm tầng heuristic dừng sớm.
+- Kết hợp kết quả JSON-LD, bottom-up và heuristic cho cả trang hiện tại lẫn HTML tải nền; giữ ưu tiên văn bản bôi đen, lọc metadata/phản hồi, loại trùng và giới hạn 200 bình luận.
+- Thêm log `console.debug("[ABSA Scraper]", ...)` ghi số lượng review theo selection, JSON-LD, bottom-up, heuristic và tổng cuối.
 - Nút “Phân tích nhanh” gọi scraper, gửi batch đến background worker, rồi hiển thị tổng số review, số sạch/spam, tỷ lệ spam cùng Top điểm khen/chê.
 - Render dữ liệu backend bằng `textContent`/DOM nodes để tránh đưa nội dung lỗi hoặc dữ liệu vào `innerHTML`.
 - Gọi `mountInPageWidget()` trong content script, đồng thời giữ listener `SCRAPE_REVIEWS` cho Popup.
@@ -50,18 +55,11 @@ Xây dựng extension Chrome Manifest V3 bằng Vite, React và TypeScript để
 - Sau khi checkpoint được chép đủ, `GET /api/health?preload=true` trả `status: ok`, `checkpoint_exists: true`, `model_loaded: true`, `model_ready: true`.
 - Gửi thử `POST /api/analyze/batch` thành công (HTTP 200), trả về 10 kết quả khía cạnh cho một bình luận và `spam_count: 0`.
 - Sau Bước 4, `npx tsc --noEmit` và `npm run build` đều thành công; xác nhận `dist/content.js` không có module import ở đầu file.
+- Sau bổ sung bottom-up scraper, `npx tsc --noEmit` và `npm run build` tiếp tục thành công; `dist/content.js` vẫn classic script không có import ở đầu file.
 
 ## Tình trạng hiện tại và việc còn lại
 
-Checkpoint PhoBERT đã được chép đủ vào `phobert-absa-local/model/`, bao gồm `config.json`, tokenizer và `model.safetensors` (khoảng 540 MB). Health preload và một lần suy luận batch đều thành công trên CPU.
-
-Cần chép checkpoint đã fine-tune từ Colab vào `phobert-absa-local/model/`, gồm `config.json`, tokenizer và một trong hai file trọng số `model.safetensors` hoặc `pytorch_model.bin`. Không dùng trọng số PhoBERT base thay cho checkpoint đã fine-tune. Sau đó kiểm tra:
-
-```text
-http://127.0.0.1:8000/api/health?preload=true
-```
-
-Khi `checkpoint_exists` và `model_ready` đều là `true`, tải lại extension và refresh trang sản phẩm để thử luồng quét → phân tích → hiển thị kết quả.
+Checkpoint PhoBERT đã được chép đủ vào `phobert-absa-local/model/`, và API đã được kiểm tra preload cùng một lần suy luận batch thành công trên CPU. Để kiểm tra thay đổi scraper mới, tải lại extension tại `chrome://extensions/`, refresh trang sản phẩm và xem log `[ABSA Scraper]` trong DevTools.
 
 Người dùng cập nhật môi trường `.venv` lên scikit-learn 1.9.1; `backend/requirements.txt` đã được cập nhật để ghim cùng phiên bản. `spam_filter.joblib` được tạo bằng scikit-learn 1.6.1 nên có thể còn phát cảnh báo tương thích khi nạp artifact.
 

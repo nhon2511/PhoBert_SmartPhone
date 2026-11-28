@@ -8,10 +8,15 @@
     "http://localhost:8000/*",
     "http://127.0.0.1:8000/*",
     "https://www.thegioididong.com/*",
+    "https://thegioididong.com/*",
     "https://cellphones.com.vn/*",
+    "https://www.cellphones.com.vn/*",
     "https://fptshop.com.vn/*",
+    "https://www.fptshop.com.vn/*",
     "https://shopee.vn/*",
-    "https://tiki.vn/*"
+    "https://www.shopee.vn/*",
+    "https://tiki.vn/*",
+    "https://www.tiki.vn/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -25,10 +30,15 @@
     {
       "matches": [
         "https://www.thegioididong.com/*",
+        "https://thegioididong.com/*",
         "https://cellphones.com.vn/*",
+        "https://www.cellphones.com.vn/*",
         "https://fptshop.com.vn/*",
+        "https://www.fptshop.com.vn/*",
         "https://shopee.vn/*",
-        "https://tiki.vn/*"
+        "https://www.shopee.vn/*",
+        "https://tiki.vn/*",
+        "https://www.tiki.vn/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

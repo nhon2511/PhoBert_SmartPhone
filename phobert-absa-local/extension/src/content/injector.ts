@@ -1,22 +1,17 @@
-import type { AspectKey, BatchAnalyzeResponse, ExtensionMessage } from "../shared/types";
+import type {
+  AspectKey,
+  BatchAnalyzeResponse,
+  BatchCommentAnalysis,
+  ExtensionMessage,
+} from "../shared/types";
 import { scrapeReviewsFromPage } from "./scraper";
 
-const WIDGET_HOST_ID = "absa-smartphone-inpage-widget";
-const MAX_TOP_ITEMS = 3;
+const FLOATING_ROOT_ID = "absa-floating-root";
 const SMARTPHONE_ASPECTS: AspectKey[] = [
-  "SCREEN",
-  "CAMERA",
-  "BATTERY",
-  "PERFORMANCE",
-  "STORAGE",
-  "DESIGN",
-  "PRICE",
-  "FEATURES",
-  "GENERAL",
-  "SER&ACC",
+  "SCREEN", "CAMERA", "BATTERY", "PERFORMANCE", "STORAGE",
+  "DESIGN", "PRICE", "FEATURES", "GENERAL", "SER&ACC",
 ];
-
-const ASPECT_LABELS_VI: Record<AspectKey, string> = {
+const ASPECT_LABELS: Record<AspectKey, string> = {
   SCREEN: "Màn hình",
   CAMERA: "Camera",
   BATTERY: "Pin & Sạc",
@@ -29,23 +24,12 @@ const ASPECT_LABELS_VI: Record<AspectKey, string> = {
   "SER&ACC": "Dịch vụ & Phụ kiện",
 };
 
-interface AspectSummary {
+interface AspectStats {
   aspect: AspectKey;
   positive: number;
   neutral: number;
   negative: number;
   total: number;
-  positivePercent: number;
-  negativePercent: number;
-}
-
-interface WidgetSummary {
-  totalComments: number;
-  cleanCount: number;
-  spamCount: number;
-  spamPercent: number;
-  topPros: AspectSummary[];
-  topCons: AspectSummary[];
 }
 
 interface AnalyzeReply {
@@ -54,119 +38,21 @@ interface AnalyzeReply {
   error?: string;
 }
 
-let widgetObserverStarted = false;
-let reinsertTimer: number | undefined;
+let trackedUrl = window.location.href;
+let urlTrackingStarted = false;
 
-function isProductDetailPage(): boolean {
-  const host = window.location.hostname.toLowerCase();
-  const path = window.location.pathname.toLowerCase();
-
-  if (host === "thegioididong.com" || host.endsWith(".thegioididong.com")) {
-    return /^\/(?:dtdd|may-tinh-bang)\/[^/]+/.test(path);
-  }
-  if (host === "cellphones.com.vn" || host.endsWith(".cellphones.com.vn")) {
-    return path.endsWith(".html") && path.length > 6;
-  }
-  return false;
+function getProductTitle(): string {
+  const title = document.querySelector("h1")?.textContent?.trim();
+  return title || document.title.split(/[|–—-]/, 1)[0]?.trim() || "Sản phẩm hiện tại";
 }
 
-function findInsertionTarget(): HTMLElement | null {
-  const host = window.location.hostname.toLowerCase();
-  const selectors = host.includes("thegioididong.com")
-    ? [".box-main h1", "section.detail h1", "h1"]
-    : [".box-product-name h1", ".box-product-name", "h1"];
-
-  for (const selector of selectors) {
-    const element = document.querySelector<HTMLElement>(selector);
-    if (element && element.getClientRects().length > 0) return element;
-  }
-  return null;
-}
-
-function summarizeResponse(data: BatchAnalyzeResponse): WidgetSummary {
-  const counters = new Map<AspectKey, { positive: number; neutral: number; negative: number }>(
-    SMARTPHONE_ASPECTS.map((aspect) => [aspect, { positive: 0, neutral: 0, negative: 0 }]),
-  );
-
-  for (const analysis of data.results ?? []) {
-    for (const result of analysis.results ?? []) {
-      const counter = counters.get(result.aspect);
-      if (!counter) continue;
-      if (result.sentiment === "Positive") counter.positive += 1;
-      else if (result.sentiment === "Neutral") counter.neutral += 1;
-      else if (result.sentiment === "Negative") counter.negative += 1;
-    }
-  }
-
-  const stats = SMARTPHONE_ASPECTS.map((aspect): AspectSummary => {
-    const counter = counters.get(aspect)!;
-    const total = counter.positive + counter.neutral + counter.negative;
-    return {
-      aspect,
-      ...counter,
-      total,
-      positivePercent: total ? Math.round((counter.positive / total) * 100) : 0,
-      negativePercent: total ? Math.round((counter.negative / total) * 100) : 0,
-    };
-  }).filter((item) => item.total > 0);
-
-  const topPros = stats
-    .filter((item) => item.positive > 0)
-    .sort((a, b) => b.positivePercent - a.positivePercent || b.positive - a.positive)
-    .slice(0, MAX_TOP_ITEMS);
-  const topCons = stats
-    .filter((item) => item.negative > 0)
-    .sort((a, b) => b.negativePercent - a.negativePercent || b.negative - a.negative)
-    .slice(0, MAX_TOP_ITEMS);
-
-  const totalComments = Number(data.total_comments ?? data.results?.length ?? 0);
-  const cleanCount = data.results?.length ?? 0;
-  const spamCount = Number(data.spam_count ?? Math.max(0, totalComments - cleanCount));
-  const rawSpamRatio = Number(data.spam_ratio ?? (totalComments ? spamCount / totalComments : 0));
-
-  return {
-    totalComments,
-    cleanCount,
-    spamCount,
-    spamPercent: Math.round((rawSpamRatio <= 1 ? rawSpamRatio * 100 : rawSpamRatio) || 0),
-    topPros,
-    topCons,
-  };
-}
-
-function buildStyles(): string {
-  return `
-    :host { display:block; margin:12px 0; font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-    * { box-sizing:border-box; }
-    .card { max-width:680px; padding:12px 14px; color:#0f172a; background:#f8fafc; border:1px solid #cbd5e1; border-radius:10px; box-shadow:0 2px 6px rgba(15,23,42,.06); }
-    .header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
-    .title { color:#1d4ed8; font-size:13.5px; font-weight:700; }
-    .subtitle { margin-top:2px; color:#64748b; font-size:11.5px; }
-    .btn { padding:7px 12px; color:#fff; background:#2563eb; border:0; border-radius:7px; font-size:12px; font-weight:600; cursor:pointer; }
-    .btn:hover { background:#1d4ed8; }
-    .btn:disabled { background:#93c5fd; cursor:wait; }
-    .status,.error { margin-top:8px; font-size:12px; }
-    .status { color:#1d4ed8; }
-    .error { padding:8px 10px; color:#b91c1c; background:#fef2f2; border:1px solid #fecaca; border-radius:7px; }
-    .meta { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; font-size:11.5px; }
-    .pill { padding:3px 8px; color:#334155; background:#e2e8f0; border-radius:999px; font-weight:600; }
-    .pill.clean { color:#15803d; background:#dcfce7; }
-    .pill.spam { color:#b91c1c; background:#fee2e2; }
-    .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px; }
-    .col { padding:8px 10px; background:#fff; border:1px solid #e2e8f0; border-radius:8px; }
-    .col-title { margin-bottom:6px; font-size:12px; font-weight:700; }
-    .col-title.pro { color:#15803d; }
-    .col-title.con { color:#b91c1c; }
-    .row { display:flex; justify-content:space-between; gap:8px; padding:4px 0; border-bottom:1px dashed #f1f5f9; font-size:12px; }
-    .row:last-child { border-bottom:0; }
-    .empty { color:#64748b; font-size:11.5px; }
-    @media (max-width:520px) { .grid { grid-template-columns:1fr; } }
-  `;
+function shouldShowDock(): boolean {
+  return window.location.pathname !== "/";
 }
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(
   tag: K,
-  className: string,
+  className = "",
   text?: string,
 ): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag);
@@ -175,122 +61,235 @@ function makeElement<K extends keyof HTMLElementTagNameMap>(
   return element;
 }
 
-function renderAspectList(items: AspectSummary[], kind: "pro" | "con"): HTMLElement {
-  const column = makeElement("section", "col");
-  column.append(makeElement("div", `col-title ${kind}`, kind === "pro" ? "Top điểm được khen" : "Top điểm bị chê"));
+function buildStyles(): string {
+  return `
+    :host, * { box-sizing: border-box; }
+    .tab { position:fixed; top:38%; right:0; z-index:2147483647; padding:10px 9px 10px 12px; border:0; border-radius:10px 0 0 10px; background:#1d4ed8; color:#fff; font:700 12px/1 system-ui,-apple-system,"Segoe UI",sans-serif; box-shadow:0 3px 12px rgba(15,23,42,.24); cursor:pointer; letter-spacing:.2px; }
+    .tab:hover { background:#1e40af; }
+    .drawer { position:fixed; top:9vh; right:0; z-index:2147483647; width:min(380px,calc(100vw - 16px)); max-height:82vh; display:flex; flex-direction:column; color:#0f172a; background:#f8fafc; border:1px solid #cbd5e1; border-right:0; border-radius:12px 0 0 12px; box-shadow:0 12px 32px rgba(15,23,42,.22); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; transform:translateX(calc(100% + 8px)); transition:transform .22s ease; overflow:hidden; }
+    .drawer.open { transform:translateX(0); }
+    .drawer-header { display:flex; gap:10px; align-items:flex-start; justify-content:space-between; padding:14px 14px 10px; background:#fff; border-bottom:1px solid #e2e8f0; }
+    .title { color:#1d4ed8; font-size:14px; font-weight:750; }
+    .product { max-width:280px; margin-top:4px; color:#64748b; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .close { flex:0 0 auto; width:27px; height:27px; border:0; border-radius:7px; background:#e2e8f0; color:#334155; cursor:pointer; font-size:20px; line-height:1; }
+    .content { overflow-y:auto; padding:12px 14px 16px; }
+    .primary { width:100%; padding:10px 12px; border:0; border-radius:8px; color:#fff; background:#2563eb; cursor:pointer; font-size:12.5px; font-weight:700; }
+    .primary:hover { background:#1d4ed8; }
+    .primary:disabled { background:#93c5fd; cursor:wait; }
+    .message { margin:9px 0 0; padding:9px 10px; border-radius:8px; color:#1d4ed8; background:#eff6ff; font-size:12px; line-height:1.45; }
+    .message.error { color:#b91c1c; background:#fef2f2; border:1px solid #fecaca; }
+    .metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:7px; margin-top:11px; }
+    .metric { padding:8px 5px; border:1px solid #e2e8f0; border-radius:8px; background:#fff; text-align:center; }
+    .metric.clean { background:#f0fdf4; border-color:#bbf7d0; }
+    .metric.spam { background:#fef2f2; border-color:#fecaca; }
+    .metric-label { color:#64748b; font-size:10px; }
+    .metric-value { margin-top:3px; color:#0f172a; font-size:14px; font-weight:750; overflow-wrap:anywhere; }
+    .columns { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+    .panel { min-width:0; padding:9px; border:1px solid #e2e8f0; border-radius:8px; background:#fff; }
+    .panel-title { margin-bottom:5px; font-size:11.5px; font-weight:750; }
+    .panel-title.pro { color:#15803d; } .panel-title.con { color:#b91c1c; }
+    .item { display:flex; justify-content:space-between; gap:5px; padding:4px 0; border-bottom:1px dashed #e2e8f0; color:#334155; font-size:11px; }
+    .item:last-child { border-bottom:0; } .item strong { color:#0f172a; white-space:nowrap; }
+    .empty { color:#94a3b8; font-size:11px; }
+    .details-toggle { width:100%; margin-top:10px; padding:7px 8px; border:1px solid #cbd5e1; border-radius:7px; color:#334155; background:#fff; cursor:pointer; font-size:11.5px; font-weight:650; }
+    .details { display:grid; gap:7px; margin-top:8px; } .details[hidden] { display:none; }
+    .aspect { padding:8px 9px; border:1px solid #e2e8f0; border-radius:8px; background:#fff; }
+    .aspect-line { display:flex; justify-content:space-between; gap:8px; margin-bottom:5px; color:#334155; font-size:11px; font-weight:650; }
+    .aspect-line span:last-child { color:#64748b; font-weight:500; }
+    .bar { display:flex; height:7px; overflow:hidden; border-radius:999px; background:#f1f5f9; } .pos { background:#16a34a; } .neu { background:#94a3b8; } .neg { background:#dc2626; }
+    @media (max-width:410px) { .drawer { top:5vh; max-height:90vh; } }
+  `;
+}
+
+function calculateStats(analyses: BatchCommentAnalysis[]): AspectStats[] {
+  return SMARTPHONE_ASPECTS.map((aspect) => {
+    let positive = 0;
+    let neutral = 0;
+    let negative = 0;
+    for (const analysis of analyses) {
+      const result = analysis.results.find((entry) => entry.aspect === aspect);
+      if (result?.sentiment === "Positive") positive += 1;
+      else if (result?.sentiment === "Neutral") neutral += 1;
+      else if (result?.sentiment === "Negative") negative += 1;
+    }
+    return { aspect, positive, neutral, negative, total: positive + neutral + negative };
+  });
+}
+
+function percent(count: number, total: number): number {
+  return total ? Math.round((count / total) * 100) : 0;
+}
+
+function renderMetric(label: string, value: string, tone = ""): HTMLElement {
+  const metric = makeElement("div", `metric ${tone}`);
+  metric.append(makeElement("div", "metric-label", label), makeElement("div", "metric-value", value));
+  return metric;
+}
+
+function renderHighlightColumn(stats: AspectStats[], type: "pro" | "con"): HTMLElement {
+  const panel = makeElement("section", "panel");
+  const isPro = type === "pro";
+  panel.append(makeElement("div", `panel-title ${type}`, isPro ? "Top 3 điểm được khen" : "Top 3 điểm bị chê"));
+  const items = stats
+    .filter((item) => (isPro ? item.positive : item.negative) > 0)
+    .sort((left, right) => {
+      const leftRate = percent(isPro ? left.positive : left.negative, left.total);
+      const rightRate = percent(isPro ? right.positive : right.negative, right.total);
+      return rightRate - leftRate || (isPro ? right.positive - left.positive : right.negative - left.negative);
+    })
+    .slice(0, 3);
 
   if (!items.length) {
-    column.append(makeElement("div", "empty", "Chưa có dữ liệu nổi bật"));
-    return column;
+    panel.append(makeElement("div", "empty", "Chưa có dữ liệu nổi bật"));
+    return panel;
   }
-
   for (const item of items) {
-    const count = kind === "pro" ? item.positive : item.negative;
-    const percent = kind === "pro" ? item.positivePercent : item.negativePercent;
-    const row = makeElement("div", "row");
+    const count = isPro ? item.positive : item.negative;
+    const row = makeElement("div", "item");
     row.append(
-      makeElement("span", "", ASPECT_LABELS_VI[item.aspect]),
-      makeElement("strong", "", `${percent}% (${count}/${item.total})`),
+      makeElement("span", "", ASPECT_LABELS[item.aspect]),
+      makeElement("strong", "", `${percent(count, item.total)}% (${count}/${item.total})`),
     );
-    column.append(row);
+    panel.append(row);
   }
-  return column;
+  return panel;
 }
 
-function renderSummary(body: HTMLElement, summary: WidgetSummary): void {
-  body.replaceChildren();
-  const meta = makeElement("div", "meta");
-  meta.append(
-    makeElement("span", "pill", `Tổng quét: ${summary.totalComments}`),
-    makeElement("span", "pill clean", `Đánh giá sạch: ${summary.cleanCount}`),
-    makeElement("span", "pill spam", `Spam/ảo: ${summary.spamCount} (${summary.spamPercent}%)`),
+function renderDetails(stats: AspectStats[]): HTMLElement {
+  const details = makeElement("section", "details");
+  details.hidden = true;
+  for (const item of stats) {
+    const aspect = makeElement("div", "aspect");
+    const line = makeElement("div", "aspect-line");
+    line.append(
+      makeElement("span", "", ASPECT_LABELS[item.aspect]),
+      makeElement("span", "", item.total ? `${item.positive}+ / ${item.neutral}= / ${item.negative}- (${item.total})` : "Chưa đề cập"),
+    );
+    const bar = makeElement("div", "bar");
+    if (item.total) {
+      const pos = makeElement("span", "pos");
+      const neu = makeElement("span", "neu");
+      const neg = makeElement("span", "neg");
+      pos.style.width = `${(item.positive / item.total) * 100}%`;
+      neu.style.width = `${(item.neutral / item.total) * 100}%`;
+      neg.style.width = `${(item.negative / item.total) * 100}%`;
+      bar.append(pos, neu, neg);
+    }
+    aspect.append(line, bar);
+    details.append(aspect);
+  }
+  return details;
+}
+
+function renderResults(container: HTMLElement, result: BatchAnalyzeResponse): void {
+  container.replaceChildren();
+  const stats = calculateStats(result.results);
+  const cleanCount = result.results.length;
+  const spamPercent = Math.round((result.spam_ratio <= 1 ? result.spam_ratio * 100 : result.spam_ratio) || 0);
+  const metrics = makeElement("div", "metrics");
+  metrics.append(
+    renderMetric("Tổng quét", String(result.total_comments)),
+    renderMetric("Đánh giá thật", String(cleanCount), "clean"),
+    renderMetric("Spam / Ảo", `${result.spam_count} (${spamPercent}%)`, "spam"),
   );
-  const grid = makeElement("div", "grid");
-  grid.append(renderAspectList(summary.topPros, "pro"), renderAspectList(summary.topCons, "con"));
-  body.append(meta, grid);
+  const columns = makeElement("div", "columns");
+  columns.append(renderHighlightColumn(stats, "pro"), renderHighlightColumn(stats, "con"));
+  const toggle = makeElement("button", "details-toggle", "Xem chi tiết 10 khía cạnh");
+  toggle.type = "button";
+  const details = renderDetails(stats);
+  toggle.addEventListener("click", () => {
+    details.hidden = !details.hidden;
+    toggle.textContent = details.hidden ? "Xem chi tiết 10 khía cạnh" : "Ẩn chi tiết 10 khía cạnh";
+  });
+  container.append(metrics, columns, toggle, details);
 }
 
-function renderWidgetInsideShadow(host: HTMLElement): void {
-  const shadow = host.attachShadow({ mode: "open" });
+function createFloatingDock(): void {
+  if (!shouldShowDock() || document.getElementById(FLOATING_ROOT_ID)) return;
 
+  const host = document.createElement("div");
+  host.id = FLOATING_ROOT_ID;
+  document.documentElement.append(host);
+  const shadow = host.attachShadow({ mode: "open" });
   const style = document.createElement("style");
   style.textContent = buildStyles();
-  const card = makeElement("section", "card");
-  card.setAttribute("aria-label", "Tóm tắt đánh giá sản phẩm bằng AI");
-
-  const header = makeElement("div", "header");
+  const tab = makeElement("button", "tab", "ABSA AI");
+  tab.type = "button";
+  tab.setAttribute("aria-expanded", "false");
+  const drawer = makeElement("aside", "drawer");
+  drawer.setAttribute("aria-label", "Phân tích đánh giá AI");
+  const header = makeElement("header", "drawer-header");
   const heading = document.createElement("div");
   heading.append(
     makeElement("div", "title", "Phân tích đánh giá AI (PhoBERT ABSA)"),
-    makeElement("div", "subtitle", "Tóm tắt nhanh 10 khía cạnh và tỷ lệ bình luận spam/ảo"),
+    makeElement("div", "product", getProductTitle()),
   );
-  const button = makeElement("button", "btn", "Phân tích nhanh");
-  button.type = "button";
-  const body = makeElement("div", "");
-  body.setAttribute("aria-live", "polite");
-  body.setAttribute("aria-atomic", "true");
-  header.append(heading, button);
-  card.append(header, body);
-  shadow.append(style, card);
+  const close = makeElement("button", "close", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", "Đóng bảng phân tích");
+  header.append(heading, close);
+  const content = makeElement("div", "content");
+  const analyze = makeElement("button", "primary", "Phân tích đánh giá trang này");
+  analyze.type = "button";
+  const output = document.createElement("div");
+  output.setAttribute("aria-live", "polite");
+  content.append(analyze, output);
+  drawer.append(header, content);
+  shadow.append(style, tab, drawer);
 
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    button.textContent = "Đang phân tích…";
-    body.replaceChildren(makeElement("div", "status", "Đang thu thập bình luận và gửi tới FastAPI…"));
+  const setOpen = (open: boolean): void => {
+    drawer.classList.toggle("open", open);
+    tab.hidden = open;
+    tab.setAttribute("aria-expanded", String(open));
+    if (open) heading.lastElementChild!.textContent = getProductTitle();
+  };
+  tab.addEventListener("click", () => setOpen(true));
+  close.addEventListener("click", () => setOpen(false));
 
+  analyze.addEventListener("click", async () => {
+    analyze.disabled = true;
+    analyze.textContent = "Đang phân tích…";
+    output.replaceChildren(makeElement("div", "message", "Đang thu thập review và gửi tới FastAPI…"));
     try {
       const scraped = await scrapeReviewsFromPage(true);
       if (!scraped.comments.length) {
-        throw new Error("Chưa tìm thấy review. Hãy cuộn tới khu vực đánh giá hoặc chọn văn bản review rồi thử lại.");
+        throw new Error("Không tìm thấy review. Hãy bôi đen các bình luận cần phân tích rồi bấm Phân tích lại.");
       }
-
       const message: ExtensionMessage = {
         type: "ANALYZE_BATCH",
-        payload: { comments: scraped.comments, aspects: [...SMARTPHONE_ASPECTS] },
+        payload: { comments: scraped.comments, aspects: SMARTPHONE_ASPECTS },
       };
-      const response = await chrome.runtime.sendMessage(message) as AnalyzeReply;
-      if (!response?.ok || !response.data) {
-        throw new Error(response?.error || "Không nhận được kết quả từ FastAPI Backend.");
+      const reply = await chrome.runtime.sendMessage(message) as AnalyzeReply;
+      if (!reply.ok || !reply.data) {
+        throw new Error(reply.error || "Không kết nối được FastAPI Backend.");
       }
-
-      renderSummary(body, summarizeResponse(response.data));
-      button.textContent = "Phân tích lại";
+      renderResults(output, reply.data);
+      analyze.textContent = "Phân tích lại";
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Đã xảy ra lỗi khi phân tích.";
-      body.replaceChildren(makeElement("div", "error", message));
-      button.textContent = "Thử lại";
+      output.replaceChildren(makeElement("div", "message error", message));
+      analyze.textContent = "Thử lại";
     } finally {
-      button.disabled = false;
+      analyze.disabled = false;
     }
   });
 }
 
-function tryInsertWidget(): void {
-  if (!isProductDetailPage() || document.getElementById(WIDGET_HOST_ID)) return;
-  const target = findInsertionTarget();
-  if (!target || !target.parentElement) return;
+function resetForUrlChange(): void {
+  if (window.location.href === trackedUrl) return;
+  trackedUrl = window.location.href;
+  document.getElementById(FLOATING_ROOT_ID)?.remove();
+  createFloatingDock();
+}
 
-  const anchor = target.tagName === "H1" && target.parentElement
-    ? target.parentElement
-    : target;
-  const host = document.createElement("div");
-  host.id = WIDGET_HOST_ID;
-  anchor.insertAdjacentElement("afterend", host);
-  renderWidgetInsideShadow(host);
+function startUrlTracking(): void {
+  if (urlTrackingStarted) return;
+  urlTrackingStarted = true;
+  window.addEventListener("popstate", resetForUrlChange);
+  window.setInterval(resetForUrlChange, 1000);
 }
 
 export function mountInPageWidget(): void {
-  if (!isProductDetailPage() || widgetObserverStarted || !document.body) return;
-  widgetObserverStarted = true;
-
-  window.setTimeout(() => {
-    tryInsertWidget();
-
-    const observer = new MutationObserver(() => {
-      if (document.getElementById(WIDGET_HOST_ID)) return;
-      window.clearTimeout(reinsertTimer);
-      reinsertTimer = window.setTimeout(tryInsertWidget, 400);
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  }, 800);
+  startUrlTracking();
+  createFloatingDock();
 }
