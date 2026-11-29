@@ -17,15 +17,18 @@ const SENTIMENT_BADGES = {
 
 export function ReviewList({ analyses, spamComments, selectedAspect, onClearAspect }: Props) {
   const [showSpam, setShowSpam] = useState(false);
-  const filtered = selectedAspect === "ALL"
-    ? analyses
-    : analyses.filter((item) => item.results.some((result) => result.aspect === selectedAspect));
+  // PhoBERT currently predicts every configured aspect for every clean review.
+  // Selecting an aspect therefore changes the prediction being inspected; it
+  // must not be presented as a filter for reviews that "mention" that aspect.
+  const filtered = analyses;
 
   return (
     <div style={{ display: "grid", gap: 9 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <strong style={{ fontSize: 11, color: "#334155" }}>
-          {selectedAspect === "ALL" ? `Bình luận sạch (${filtered.length})` : `Lọc: ${ASPECT_LABELS_VI[selectedAspect]} (${filtered.length})`}
+          {selectedAspect === "ALL"
+            ? `Bình luận sạch (${filtered.length})`
+            : `Nhãn dự đoán: ${ASPECT_LABELS_VI[selectedAspect]} (${filtered.length})`}
         </strong>
         {selectedAspect !== "ALL" && (
           <button type="button" onClick={onClearAspect} style={{ border: 0, borderRadius: 6, padding: "3px 8px", cursor: "pointer" }}>
@@ -41,7 +44,10 @@ export function ReviewList({ analyses, spamComments, selectedAspect, onClearAspe
           <article key={`${index}-${item.comment.slice(0, 24)}`} style={{ padding: 9, border: "1px solid #e2e8f0", borderRadius: 8, background: "#fff", fontSize: 11 }}>
             <div style={{ color: "#1e293b", lineHeight: 1.45, marginBottom: 6 }}>{item.comment}</div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-              {item.results.map((result, resultIndex) => {
+              {(selectedAspect === "ALL"
+                ? item.results
+                : item.results.filter((result) => result.aspect === selectedAspect)
+              ).map((result, resultIndex) => {
                 const badge = SENTIMENT_BADGES[result.sentiment];
                 return (
                   <span key={`${result.aspect}-${resultIndex}`} style={{ background: badge.background, color: badge.color, padding: "2px 6px", borderRadius: 999, fontSize: 10, fontWeight: 600 }}>

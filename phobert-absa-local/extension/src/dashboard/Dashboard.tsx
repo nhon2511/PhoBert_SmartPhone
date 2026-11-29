@@ -1,0 +1,607 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type {
+  AnalysisSnapshot,
+  AspectKey,
+  AspectSentimentResult,
+  BatchCommentAnalysis,
+} from "../shared/types";
+import { SMARTPHONE_ASPECTS } from "../shared/types";
+import {
+  ASPECT_LABELS_VI,
+  calculateAspectStats,
+  calculateSentimentSummary,
+  netSentimentScore,
+  percent,
+  SENTIMENT_LABELS_VI,
+  type AspectStats,
+} from "../shared/analysis";
+import {
+  ANALYSIS_HISTORY_STORAGE_KEY,
+  clearAnalysisHistory,
+  deleteAnalysisSnapshot,
+  getAnalysisHistory,
+} from "../shared/analysis-history";
+
+type SentimentFilter = "ALL" | AspectSentimentResult["sentiment"];
+
+const numberFormatter = new Intl.NumberFormat("vi-VN");
+const dateFormatter = new Intl.DateTimeFormat("vi-VN", {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+const sentimentClass: Record<AspectSentimentResult["sentiment"], string> = {
+  Positive: "positive",
+  Neutral: "neutral",
+  Negative: "negative",
+};
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : dateFormatter.format(date);
+}
+
+function formatPercent(value: number, digits = 0): string {
+  return `${value.toFixed(digits).replace(".", ",")}%`;
+}
+
+function hostFromUrl(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "Trang đã quét";
+  }
+}
+
+function fileName(value: string): string {
+  const normalized = value.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return normalized
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 56)
+    .toLowerCase() || "absa-report";
+}
+
+function downloadFile(name: string, content: string, type: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function csvCell(value: string | number | undefined): string {
+  const text = value === undefined ? "" : String(value);
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function buildCsv(snapshot: AnalysisSnapshot): string {
+  const headers = [
+    "Loại dữ liệu",
+    "Sản phẩm",
+    "URL",
+    "Thời điểm quét",
+    "Bình luận",
+    "Lý do lọc spam",
+    ...SMARTPHONE_ASPECTS.flatMap((aspect) => [
+      `${ASPECT_LABELS_VI[aspect]} - Nhãn`,
+      `${ASPECT_LABELS_VI[aspect]} - Độ tin cậy`,
+    ]),
+  ];
+  const common = [snapshot.scrape.productTitle, snapshot.scrape.url, snapshot.capturedAt];
+  const rows = snapshot.result.results.map((analysis) => {
+    const byAspect = new Map(analysis.results.map((entry) => [entry.aspect, entry]));
+    return [
+      "Review sạch",
+      ...common,
+      analysis.comment,
+      "",
+      ...SMARTPHONE_ASPECTS.flatMap((aspect) => {
+        const prediction = byAspect.get(aspect);
+        return [
+          prediction ? SENTIMENT_LABELS_VI[prediction.sentiment] : "",
+          prediction?.confidence === undefined ? "" : `${(prediction.confidence * 100).toFixed(1)}%`,
+        ];
+      }),
+    ];
+  });
+  for (const spam of snapshot.result.spam_comments) {
+    rows.push([
+      "Spam / nghi ngờ",
+      ...common,
+      spam.comment,
+      spam.reason,
+      ...SMARTPHONE_ASPECTS.flatMap(() => ["", ""]),
+    ]);
+  }
+  return `\ufeff${[headers, ...rows].map((row) => row.map((value) => csvCell(value)).join(",")).join("\n")}`;
+}
+
+function countHistory(history: AnalysisSnapshot[]) {
+  return history.reduce((total, item) => ({
+    scanned: total.scanned + item.result.total_comments,
+    clean: total.clean + item.result.results.length,
+    spam: total.spam + item.result.spam_count,
+  }), { scanned: 0, clean: 0, spam: 0 });
+}
+
+export function Dashboard() {
+  const [history, setHistory] = useState<AnalysisSnapshot[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [aspectFilter, setAspectFilter] = useState<AspectKey | "ALL">("ALL");
+  const [sentimentFilter, setSentimentFilter] = useState<SentimentFilter>("ALL");
+  const [query, setQuery] = useState("");
+  const [reviewLimit, setReviewLimit] = useState(20);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const snapshots = await getAnalysisHistory();
+      setHistory(snapshots);
+      setError(null);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Không thể đọc lịch sử phân tích.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
+      if (areaName === "local" && changes[ANALYSIS_HISTORY_STORAGE_KEY]) void loadHistory();
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
+  }, [loadHistory]);
+
+  const selected = useMemo(
+    () => history.find((item) => item.id === selectedId) ?? history[0] ?? null,
+    [history, selectedId],
+  );
+  const historyTotals = useMemo(() => countHistory(history), [history]);
+  const aspectStats = useMemo(
+    () => selected ? calculateAspectStats(selected.result.results) : [],
+    [selected],
+  );
+  const sentimentSummary = useMemo(
+    () => selected ? calculateSentimentSummary(selected.result.results) : null,
+    [selected],
+  );
+  const strongAspects = useMemo(
+    () => [...aspectStats]
+      .sort((left, right) => netSentimentScore(right) - netSentimentScore(left) || right.positive - left.positive)
+      .slice(0, 3),
+    [aspectStats],
+  );
+  const concernAspects = useMemo(
+    () => [...aspectStats]
+      .sort((left, right) => netSentimentScore(left) - netSentimentScore(right) || right.negative - left.negative)
+      .slice(0, 3),
+    [aspectStats],
+  );
+  const filteredReviews = useMemo(() => {
+    if (!selected) return [];
+    const normalizedQuery = query.trim().toLocaleLowerCase("vi");
+    return selected.result.results.filter((analysis) => {
+      const aspectPrediction = aspectFilter === "ALL"
+        ? undefined
+        : analysis.results.find((prediction) => prediction.aspect === aspectFilter);
+      const applicablePredictions = aspectPrediction ? [aspectPrediction] : analysis.results;
+      const matchesSentiment = sentimentFilter === "ALL"
+        || applicablePredictions.some((prediction) => prediction.sentiment === sentimentFilter);
+      const matchesQuery = !normalizedQuery || analysis.comment.toLocaleLowerCase("vi").includes(normalizedQuery);
+      return matchesSentiment && matchesQuery;
+    });
+  }, [aspectFilter, query, selected, sentimentFilter]);
+
+  function resetReviewLimit() {
+    setReviewLimit(20);
+  }
+
+  async function removeSnapshot(id: string) {
+    if (!window.confirm("Xóa lần quét này khỏi lịch sử Dashboard?")) return;
+    const next = await deleteAnalysisSnapshot(id);
+    setHistory(next);
+    if (selectedId === id) setSelectedId(next[0]?.id ?? null);
+  }
+
+  async function clearHistory() {
+    if (!window.confirm("Xóa toàn bộ lịch sử phân tích đã lưu trên trình duyệt này?")) return;
+    await clearAnalysisHistory();
+    setHistory([]);
+    setSelectedId(null);
+  }
+
+  function selectSnapshot(id: string) {
+    setSelectedId(id);
+    setAspectFilter("ALL");
+    setSentimentFilter("ALL");
+    setQuery("");
+    resetReviewLimit();
+  }
+
+  if (loading) {
+    return <main className="dashboard-loading">Đang tải Dashboard…</main>;
+  }
+
+  return (
+    <main className="dashboard-shell">
+      <aside className="history-sidebar">
+        <div className="brand">
+          <span className="brand-mark">AI</span>
+          <div>
+            <p>PHOBERT ABSA</p>
+            <h1>Review Dashboard</h1>
+          </div>
+        </div>
+
+        <section className="history-summary" aria-label="Tổng quan lịch sử">
+          <span>LỊCH SỬ CỤC BỘ</span>
+          <strong>{history.length} lần quét</strong>
+          <small>{numberFormatter.format(historyTotals.clean)} review sạch · {numberFormatter.format(historyTotals.spam)} spam đã lọc</small>
+        </section>
+
+        <div className="history-heading">
+          <h2>Phiên phân tích</h2>
+          {history.length > 0 && (
+            <button className="text-button danger" type="button" onClick={() => void clearHistory()}>
+              Xóa tất cả
+            </button>
+          )}
+        </div>
+
+        <div className="history-list">
+          {history.length === 0 ? (
+            <div className="history-empty">Chưa có phiên phân tích. Hãy mở extension trên một trang sản phẩm và bấm quét.</div>
+          ) : history.map((snapshot) => {
+            const active = snapshot.id === selected?.id;
+            return (
+              <button
+                type="button"
+                className={`history-item ${active ? "active" : ""}`}
+                onClick={() => selectSnapshot(snapshot.id)}
+                key={snapshot.id}
+              >
+                <span className="history-source">{hostFromUrl(snapshot.scrape.url)}</span>
+                <strong>{snapshot.scrape.productTitle}</strong>
+                <span>{formatDate(snapshot.capturedAt)}</span>
+                <small>{snapshot.result.results.length} sạch · {snapshot.result.spam_count} spam</small>
+              </button>
+            );
+          })}
+        </div>
+
+        <p className="local-note">Dữ liệu chỉ được giữ trong bộ nhớ cục bộ của extension (tối đa 10 phiên gần nhất).</p>
+      </aside>
+
+      <section className="dashboard-content">
+        {error && <div className="error-banner" role="alert">Không thể tải lịch sử: {error}</div>}
+
+        {!selected ? (
+          <EmptyDashboard />
+        ) : (
+          <>
+            <header className="dashboard-header">
+              <div>
+                <p className="eyebrow">PHIÊN ĐANG XEM · {hostFromUrl(selected.scrape.url)}</p>
+                <h2>{selected.scrape.productTitle}</h2>
+                <div className="metadata">
+                  <span>Quét lúc {formatDate(selected.capturedAt)}</span>
+                  <span>•</span>
+                  <a href={selected.scrape.url} target="_blank" rel="noreferrer">Mở trang nguồn ↗</a>
+                  <span>•</span>
+                  <span>{selected.source === "in-page" ? "Từ bảng nhanh trên trang" : "Từ popup extension"}</span>
+                </div>
+              </div>
+              <div className="header-actions">
+                <button type="button" className="secondary-button" onClick={() => downloadFile(
+                  `${fileName(selected.scrape.productTitle)}-absa.json`,
+                  JSON.stringify({ exportedAt: new Date().toISOString(), snapshot: selected }, null, 2),
+                  "application/json;charset=utf-8",
+                )}>Xuất JSON</button>
+                <button type="button" className="primary-button" onClick={() => downloadFile(
+                  `${fileName(selected.scrape.productTitle)}-absa.csv`,
+                  buildCsv(selected),
+                  "text/csv;charset=utf-8",
+                )}>Xuất CSV</button>
+                <button type="button" className="icon-button" title="Xóa phiên này" aria-label="Xóa phiên này" onClick={() => void removeSnapshot(selected.id)}>×</button>
+              </div>
+            </header>
+
+            <section className="metric-grid" aria-label="Chỉ số tổng quan">
+              <MetricCard label="Tổng bình luận quét" value={numberFormatter.format(selected.result.total_comments)} caption="Trước khi lọc spam" icon="◫" />
+              <MetricCard label="Review sạch" value={numberFormatter.format(selected.result.results.length)} caption={`${formatPercent(percent(selected.result.results.length, selected.result.total_comments))} dữ liệu đầu vào`} tone="green" icon="✓" />
+              <MetricCard label="Spam / nghi ngờ" value={numberFormatter.format(selected.result.spam_count)} caption={`${formatPercent(percent(selected.result.spam_count, selected.result.total_comments), 1)} đã tách riêng`} tone="red" icon="!" />
+              <MetricCard label="Độ tin cậy TB" value={formatPercent((sentimentSummary?.averageConfidence ?? 0) * 100, 1)} caption="Trên toàn bộ dự đoán" tone="blue" icon="◎" />
+            </section>
+
+            <section className="dashboard-grid overview-grid">
+              {sentimentSummary && <SentimentDonut summary={sentimentSummary} />}
+              <section className="card score-card">
+                <div className="card-heading">
+                  <div>
+                    <p className="section-kicker">CHỈ SỐ CẢM NHẬN RÒNG</p>
+                    <h3>{formatPercent(netSentimentScore(sentimentSummary!), 1)}</h3>
+                  </div>
+                  <span className={netSentimentScore(sentimentSummary!) >= 0 ? "score-badge positive" : "score-badge negative"}>
+                    {netSentimentScore(sentimentSummary!) >= 0 ? "Nghiêng tích cực" : "Cần lưu ý"}
+                  </span>
+                </div>
+                <p className="muted">Tính bằng tỷ lệ dự đoán tích cực trừ tỷ lệ tiêu cực; không phải điểm đánh giá sao của sàn.</p>
+                <div className="score-scale" aria-label="Thang cảm nhận ròng">
+                  <span className="score-negative" />
+                  <span className="score-neutral" />
+                  <span className="score-positive" />
+                  <i style={{ left: `${Math.max(2, Math.min(98, (netSentimentScore(sentimentSummary!) + 100) / 2))}%` }} />
+                </div>
+                <div className="score-labels"><span>-100</span><span>0</span><span>+100</span></div>
+              </section>
+            </section>
+
+            <section className="insight-grid">
+              <AspectHighlight title="Điểm có tín hiệu tích cực" subtitle="Xếp theo cảm nhận ròng" stats={strongAspects} variant="positive" />
+              <AspectHighlight title="Điểm cần xem kỹ" subtitle="Xếp theo cảm nhận ròng thấp" stats={concernAspects} variant="negative" />
+              <section className="card data-note">
+                <p className="section-kicker">CÁCH ĐỌC DỮ LIỆU</p>
+                <h3>Phân bố dự đoán, không phải lượt đề cập</h3>
+                <p>PhoBERT hiện dự đoán cả 10 khía cạnh cho mỗi review sạch. Vì vậy, biểu đồ cho biết cảm xúc mô hình dự đoán theo từng khía cạnh, chưa chứng minh khía cạnh đó thực sự xuất hiện trong câu.</p>
+              </section>
+            </section>
+
+            <section className="card aspect-card">
+              <div className="card-heading stacked-heading">
+                <div>
+                  <p className="section-kicker">10 KHÍA CẠNH</p>
+                  <h3>Phân bố cảm xúc dự đoán</h3>
+                </div>
+                <div className="legend" aria-label="Chú giải biểu đồ">
+                  <span><i className="legend-dot positive" />Tích cực</span>
+                  <span><i className="legend-dot neutral" />Trung tính</span>
+                  <span><i className="legend-dot negative" />Tiêu cực</span>
+                </div>
+              </div>
+              <p className="muted">Bấm một hàng để lọc danh sách review theo nhãn dự đoán của khía cạnh đó.</p>
+              <AspectBars stats={aspectStats} activeAspect={aspectFilter} onSelect={(aspect) => {
+                setAspectFilter(aspect);
+                resetReviewLimit();
+              }} />
+            </section>
+
+            <section className="card explorer-card">
+              <div className="card-heading stacked-heading">
+                <div>
+                  <p className="section-kicker">KIỂM CHỨNG DỮ LIỆU</p>
+                  <h3>Khám phá review sạch</h3>
+                </div>
+                <span className="count-pill">{numberFormatter.format(filteredReviews.length)} / {numberFormatter.format(selected.result.results.length)} review</span>
+              </div>
+              <div className="filter-row">
+                <label>
+                  <span>Khía cạnh</span>
+                  <select value={aspectFilter} onChange={(event) => {
+                    setAspectFilter(event.target.value as AspectKey | "ALL");
+                    resetReviewLimit();
+                  }}>
+                    <option value="ALL">Tất cả khía cạnh</option>
+                    {SMARTPHONE_ASPECTS.map((aspect) => <option key={aspect} value={aspect}>{ASPECT_LABELS_VI[aspect]}</option>)}
+                  </select>
+                </label>
+                <label>
+                  <span>Cảm xúc</span>
+                  <select value={sentimentFilter} onChange={(event) => {
+                    setSentimentFilter(event.target.value as SentimentFilter);
+                    resetReviewLimit();
+                  }}>
+                    <option value="ALL">Tất cả cảm xúc</option>
+                    <option value="Positive">Tích cực</option>
+                    <option value="Neutral">Trung tính</option>
+                    <option value="Negative">Tiêu cực</option>
+                  </select>
+                </label>
+                <label className="search-field">
+                  <span>Tìm nội dung</span>
+                  <input value={query} onChange={(event) => {
+                    setQuery(event.target.value);
+                    resetReviewLimit();
+                  }} placeholder="Ví dụ: pin, camera…" />
+                </label>
+              </div>
+              <p className="filter-note">
+                {aspectFilter === "ALL"
+                  ? "Khi chưa chọn khía cạnh, bộ lọc cảm xúc giữ review có ít nhất một dự đoán phù hợp."
+                  : `Đang xem nhãn dự đoán cho “${ASPECT_LABELS_VI[aspectFilter]}”.`}
+              </p>
+              <div className="review-list">
+                {filteredReviews.slice(0, reviewLimit).map((review, index) => (
+                  <ReviewCard key={`${review.comment}-${index}`} review={review} selectedAspect={aspectFilter} />
+                ))}
+                {filteredReviews.length === 0 && <div className="no-results">Không có review phù hợp với bộ lọc hiện tại.</div>}
+              </div>
+              {filteredReviews.length > reviewLimit && (
+                <button className="load-more" type="button" onClick={() => setReviewLimit((value) => value + 20)}>
+                  Xem thêm {Math.min(20, filteredReviews.length - reviewLimit)} review
+                </button>
+              )}
+            </section>
+
+            <SpamEvidence snapshot={selected} />
+          </>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function EmptyDashboard() {
+  return (
+    <section className="empty-dashboard">
+      <div className="empty-icon">◌</div>
+      <p className="eyebrow">CHƯA CÓ DỮ LIỆU</p>
+      <h2>Dashboard sẽ tự nhận kết quả từ extension</h2>
+      <p>Trên trang sản phẩm, mở popup hoặc bảng ABSA bên phải rồi chọn “Phân tích”. Kết quả sẽ xuất hiện tại đây và được lưu cục bộ để bạn đối chiếu, lọc review và xuất báo cáo.</p>
+      <ol>
+        <li>Mở một trang sản phẩm smartphone có review.</li>
+        <li>Bấm <strong>Quét &amp; Phân tích</strong> trong extension.</li>
+        <li>Quay lại Dashboard để xem chi tiết.</li>
+      </ol>
+    </section>
+  );
+}
+
+function MetricCard({ label, value, caption, tone = "default", icon }: {
+  label: string;
+  value: string;
+  caption: string;
+  tone?: "default" | "green" | "red" | "blue";
+  icon: string;
+}) {
+  return (
+    <section className={`metric-card ${tone}`}>
+      <div className="metric-icon">{icon}</div>
+      <p>{label}</p>
+      <strong>{value}</strong>
+      <small>{caption}</small>
+    </section>
+  );
+}
+
+function SentimentDonut({ summary }: { summary: ReturnType<typeof calculateSentimentSummary> }) {
+  const positive = percent(summary.positive, summary.total, 2);
+  const neutral = percent(summary.neutral, summary.total, 2);
+  const negative = percent(summary.negative, summary.total, 2);
+  const positiveEnd = positive;
+  const neutralEnd = positive + neutral;
+  const conic = `conic-gradient(#16a34a 0 ${positiveEnd}%, #94a3b8 ${positiveEnd}% ${neutralEnd}%, #dc2626 ${neutralEnd}% 100%)`;
+  return (
+    <section className="card donut-card">
+      <div>
+        <p className="section-kicker">TOÀN BỘ DỰ ĐOÁN</p>
+        <h3>Cán cân cảm xúc</h3>
+        <p className="muted">{numberFormatter.format(summary.total)} dự đoán trên review sạch</p>
+      </div>
+      <div className="donut-area">
+        <div className="donut" style={{ background: conic }} aria-label="Biểu đồ tròn cảm xúc">
+          <div><strong>{formatPercent(positive)}</strong><span>tích cực</span></div>
+        </div>
+        <dl className="sentiment-list">
+          <div><dt><i className="legend-dot positive" />Tích cực</dt><dd>{formatPercent(positive, 1)}</dd></div>
+          <div><dt><i className="legend-dot neutral" />Trung tính</dt><dd>{formatPercent(neutral, 1)}</dd></div>
+          <div><dt><i className="legend-dot negative" />Tiêu cực</dt><dd>{formatPercent(negative, 1)}</dd></div>
+        </dl>
+      </div>
+    </section>
+  );
+}
+
+function AspectHighlight({ title, subtitle, stats, variant }: {
+  title: string;
+  subtitle: string;
+  stats: AspectStats[];
+  variant: "positive" | "negative";
+}) {
+  return (
+    <section className={`card highlight-card ${variant}`}>
+      <p className="section-kicker">{subtitle}</p>
+      <h3>{title}</h3>
+      <ol>
+        {stats.map((stat, index) => {
+          const rate = variant === "positive" ? percent(stat.positive, stat.total, 1) : percent(stat.negative, stat.total, 1);
+          return (
+            <li key={stat.aspect}>
+              <span className="rank">0{index + 1}</span>
+              <span className="highlight-label">{ASPECT_LABELS_VI[stat.aspect]}<small>{formatPercent(netSentimentScore(stat), 1)} ròng</small></span>
+              <strong>{formatPercent(rate, 1)}</strong>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+function AspectBars({ stats, activeAspect, onSelect }: {
+  stats: AspectStats[];
+  activeAspect: AspectKey | "ALL";
+  onSelect: (aspect: AspectKey | "ALL") => void;
+}) {
+  return (
+    <div className="aspect-bars">
+      {stats.map((stat) => {
+        const isActive = activeAspect === stat.aspect;
+        const positive = percent(stat.positive, stat.total, 2);
+        const neutral = percent(stat.neutral, stat.total, 2);
+        const negative = percent(stat.negative, stat.total, 2);
+        return (
+          <button type="button" key={stat.aspect} className={`aspect-bar-row ${isActive ? "active" : ""}`} onClick={() => onSelect(isActive ? "ALL" : stat.aspect)}>
+            <span className="aspect-name">{ASPECT_LABELS_VI[stat.aspect]}</span>
+            <span className="stacked-bar" aria-label={`${positive}% tích cực, ${neutral}% trung tính, ${negative}% tiêu cực`}>
+              <i className="positive" style={{ width: `${positive}%` }} />
+              <i className="neutral" style={{ width: `${neutral}%` }} />
+              <i className="negative" style={{ width: `${negative}%` }} />
+            </span>
+            <span className="aspect-values"><b>{formatPercent(positive)}</b><span>{formatPercent(neutral)}</span><em>{formatPercent(negative)}</em></span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ReviewCard({ review, selectedAspect }: { review: BatchCommentAnalysis; selectedAspect: AspectKey | "ALL" }) {
+  const focus = selectedAspect === "ALL"
+    ? review.results.find((prediction) => prediction.aspect === "GENERAL")
+    : review.results.find((prediction) => prediction.aspect === selectedAspect);
+  return (
+    <article className="review-card">
+      <p>{review.comment}</p>
+      {focus && (
+        <span className={`sentiment-chip ${sentimentClass[focus.sentiment]}`}>
+          {selectedAspect === "ALL" ? "Đánh giá chung" : ASPECT_LABELS_VI[selectedAspect]}: {SENTIMENT_LABELS_VI[focus.sentiment]}
+          {typeof focus.confidence === "number" && <small>{formatPercent(focus.confidence * 100, 1)}</small>}
+        </span>
+      )}
+      <details>
+        <summary>Xem 10 nhãn dự đoán</summary>
+        <div className="prediction-chips">
+          {review.results.map((prediction) => (
+            <span key={prediction.aspect} className={`prediction-chip ${sentimentClass[prediction.sentiment]}`}>
+              {ASPECT_LABELS_VI[prediction.aspect]} · {SENTIMENT_LABELS_VI[prediction.sentiment]}
+            </span>
+          ))}
+        </div>
+      </details>
+    </article>
+  );
+}
+
+function SpamEvidence({ snapshot }: { snapshot: AnalysisSnapshot }) {
+  const spam = snapshot.result.spam_comments;
+  return (
+    <section className="card spam-card">
+      <div className="card-heading stacked-heading">
+        <div>
+          <p className="section-kicker">MINH CHỨNG LỌC NHIỄU</p>
+          <h3>Spam / review nghi ngờ</h3>
+        </div>
+        <span className="spam-count">{spam.length} đã tách</span>
+      </div>
+      {spam.length === 0 ? (
+        <p className="muted">Không có bình luận nào bị bộ lọc spam đánh dấu trong phiên quét này.</p>
+      ) : (
+        <div className="spam-list">
+          {spam.map((item, index) => (
+            <article key={`${item.comment}-${index}`}>
+              <p>{item.comment}</p>
+              <small>{item.reason}</small>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

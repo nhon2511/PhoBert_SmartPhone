@@ -172,3 +172,29 @@ Phân tích tối đa 200 bình luận trong một request. Bình luận spam đ
 
 1. **Không có nhãn `Not Mentioned`:** Tập dữ liệu huấn luyện chỉ gán nhãn cảm xúc (Negative: 0, Neutral: 1, Positive: 2) cho các khía cạnh được cung cấp, không phân loại khía cạnh có xuất hiện hay không. Nếu chọn một khía cạnh không có trong câu, mô hình vẫn sẽ phân loại cảm xúc cho khía cạnh đó. Người dùng cần chủ động chọn khía cạnh cần quan tâm.
 2. **Định dạng đầu vào (Input Pipeline):** Mô hình sử dụng tiền xử lý tiếng Việt nguyên bản, định dạng chuỗi `[ASPECT] {aspect} [TEXT] {comment}` với độ dài tối đa `max_length = 128` khớp chính xác với notebook huấn luyện.
+
+---
+
+## 7. Dashboard Browser Extension
+
+Extension có một Dashboard riêng để xem lại, đối chiếu và xuất kết quả phân tích từ nhiều trang sản phẩm. Dashboard chạy **ngay trong extension**, nên dữ liệu review không bị đưa qua URL hoặc một dịch vụ bên thứ ba.
+
+### Build và nạp lại extension
+
+```powershell
+cd extension
+npm ci
+npm run build
+```
+
+Trong `chrome://extensions`, bấm **Tải lại** extension đang nạp từ thư mục `extension/dist/`.
+
+### Cách dùng
+
+1. Mở trang sản phẩm và bấm **Quét & Phân tích đánh giá trang này** trong popup, hoặc dùng bảng ABSA ở cạnh phải trang.
+2. Sau khi có kết quả, bấm **Mở Dashboard phân tích** trong popup hoặc **Mở Dashboard đầy đủ** trong bảng ABSA.
+3. Dashboard cung cấp KPI tổng quan, biểu đồ cảm xúc của 10 khía cạnh, top tín hiệu tích cực/tiêu cực, bộ lọc và tìm kiếm review, danh sách spam bị tách, cùng nút xuất **CSV** và **JSON**.
+
+Lịch sử được lưu cục bộ trong `chrome.storage.local` và giữ tối đa 10 phiên gần nhất. Có thể xóa từng phiên hoặc toàn bộ lịch sử ngay trong Dashboard.
+
+> **Diễn giải đúng kết quả:** PhoBERT hiện dự đoán cảm xúc của cả 10 khía cạnh trên mỗi review sạch. Vì vậy, các biểu đồ biểu thị *phân bố dự đoán theo khía cạnh*, không phải số lần một khía cạnh thực sự được nhắc đến trong review.

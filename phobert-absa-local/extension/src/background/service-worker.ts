@@ -3,6 +3,7 @@
   BatchAnalyzeResponse,
   ExtensionMessage,
 } from "../shared/types";
+import { saveAnalysisSnapshot } from "../shared/analysis-history";
 
 const DEFAULT_API_BASE = "http://localhost:8000";
 
@@ -46,19 +47,47 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onMessage.addListener(
   (message: ExtensionMessage, _sender, sendResponse) => {
-    if (message.type !== "ANALYZE_BATCH") return;
+    if (message.type === "ANALYZE_BATCH") {
+      analyzeBatch(message.payload, message.apiUrl)
+        .then((data) => sendResponse({ ok: true, data }))
+        .catch((error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error
+              ? error.message
+              : "Không thể kết nối tới FastAPI Backend (kiểm tra cổng 8000).",
+          }),
+        );
 
-    analyzeBatch(message.payload, message.apiUrl)
-      .then((data) => sendResponse({ ok: true, data }))
-      .catch((error: unknown) =>
-        sendResponse({
-          ok: false,
-          error: error instanceof Error
-            ? error.message
-            : "Không thể kết nối tới FastAPI Backend (kiểm tra cổng 8000).",
-        }),
-      );
+      return true;
+    }
 
-    return true;
+    if (message.type === "SAVE_ANALYSIS") {
+      saveAnalysisSnapshot(message.snapshot)
+        .then(() => sendResponse({ ok: true }))
+        .catch((error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message : "Không thể lưu lịch sử phân tích.",
+          }),
+        );
+
+      return true;
+    }
+
+    if (message.type === "OPEN_DASHBOARD") {
+      chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") })
+        .then(() => sendResponse({ ok: true }))
+        .catch((error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message : "Không thể mở dashboard.",
+          }),
+        );
+
+      return true;
+    }
+
+    return false;
   },
 );

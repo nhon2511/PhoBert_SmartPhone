@@ -1,8 +1,10 @@
 import type {
+  AnalysisSnapshot,
   AspectKey,
   BatchAnalyzeResponse,
   BatchCommentAnalysis,
   ExtensionMessage,
+  ScrapeResult,
 } from "../shared/types";
 import { scrapeReviewsFromPage } from "./scraper";
 
@@ -92,6 +94,8 @@ function buildStyles(): string {
     .item:last-child { border-bottom:0; } .item strong { color:#0f172a; white-space:nowrap; }
     .empty { color:#94a3b8; font-size:11px; }
     .details-toggle { width:100%; margin-top:10px; padding:7px 8px; border:1px solid #cbd5e1; border-radius:7px; color:#334155; background:#fff; cursor:pointer; font-size:11.5px; font-weight:650; }
+    .dashboard-link { width:100%; margin-top:8px; padding:8px; border:1px solid #93c5fd; border-radius:7px; color:#1d4ed8; background:#eff6ff; cursor:pointer; font-size:11.5px; font-weight:700; }
+    .dashboard-link:hover { background:#dbeafe; }
     .details { display:grid; gap:7px; margin-top:8px; } .details[hidden] { display:none; }
     .aspect { padding:8px 9px; border:1px solid #e2e8f0; border-radius:8px; background:#fff; }
     .aspect-line { display:flex; justify-content:space-between; gap:8px; margin-bottom:5px; color:#334155; font-size:11px; font-weight:650; }
@@ -163,7 +167,7 @@ function renderDetails(stats: AspectStats[]): HTMLElement {
     const line = makeElement("div", "aspect-line");
     line.append(
       makeElement("span", "", ASPECT_LABELS[item.aspect]),
-      makeElement("span", "", item.total ? `${item.positive}+ / ${item.neutral}= / ${item.negative}- (${item.total})` : "Chưa đề cập"),
+      makeElement("span", "", item.total ? `${item.positive}+ / ${item.neutral}= / ${item.negative}- (${item.total})` : "Chưa có review sạch"),
     );
     const bar = makeElement("div", "bar");
     if (item.total) {
@@ -201,7 +205,36 @@ function renderResults(container: HTMLElement, result: BatchAnalyzeResponse): vo
     details.hidden = !details.hidden;
     toggle.textContent = details.hidden ? "Xem chi tiết 10 khía cạnh" : "Ẩn chi tiết 10 khía cạnh";
   });
-  container.append(metrics, columns, toggle, details);
+  const dashboard = makeElement("button", "dashboard-link", "Mở Dashboard đầy đủ ↗");
+  dashboard.type = "button";
+  dashboard.addEventListener("click", () => {
+    void chrome.runtime.sendMessage({ type: "OPEN_DASHBOARD" }).catch(() => {
+      window.open(chrome.runtime.getURL("dashboard.html"), "_blank", "noopener");
+    });
+  });
+  container.append(metrics, columns, toggle, details, dashboard);
+}
+
+async function saveForDashboard(scraped: ScrapeResult, result: BatchAnalyzeResponse): Promise<void> {
+  try {
+    // Keep this factory inside the content bundle. Content scripts declared in
+    // manifest.json are classic scripts, so a runtime import here would make
+    // Vite emit an ES-module import that Chrome cannot execute.
+    const snapshot: AnalysisSnapshot = {
+      id: crypto.randomUUID(),
+      capturedAt: new Date().toISOString(),
+      source: "in-page",
+      scrape: scraped,
+      result,
+    };
+    const reply = await chrome.runtime.sendMessage({
+      type: "SAVE_ANALYSIS",
+      snapshot,
+    }) as { ok?: boolean; error?: string };
+    if (!reply?.ok) console.warn("[ABSA Dashboard] Could not save analysis:", reply?.error);
+  } catch (error) {
+    console.warn("[ABSA Dashboard] Could not save analysis:", error);
+  }
 }
 
 function createFloatingDock(): void {
@@ -264,6 +297,7 @@ function createFloatingDock(): void {
         throw new Error(reply.error || "Không kết nối được FastAPI Backend.");
       }
       renderResults(output, reply.data);
+      void saveForDashboard(scraped, reply.data);
       analyze.textContent = "Phân tích lại";
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Đã xảy ra lỗi khi phân tích.";

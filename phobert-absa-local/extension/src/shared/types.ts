@@ -50,6 +50,21 @@ export interface ScrapeResult {
   comments: string[];
 }
 
+/**
+ * A locally persisted analysis run.  It deliberately keeps the scraped input
+ * together with the API response so the dashboard can be opened later without
+ * sending reviews through a URL or re-running the model.
+ */
+export interface AnalysisSnapshot {
+  id: string;
+  capturedAt: string;
+  source: "popup" | "in-page";
+  scrape: ScrapeResult;
+  result: BatchAnalyzeResponse;
+}
+
 export type ExtensionMessage =
   | { type: "SCRAPE_REVIEWS"; autoExpand?: boolean }
-  | { type: "ANALYZE_BATCH"; payload: BatchAnalyzeRequest; apiUrl?: string };
+  | { type: "ANALYZE_BATCH"; payload: BatchAnalyzeRequest; apiUrl?: string }
+  | { type: "SAVE_ANALYSIS"; snapshot: AnalysisSnapshot }
+  | { type: "OPEN_DASHBOARD" };

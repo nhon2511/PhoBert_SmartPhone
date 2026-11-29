@@ -1,26 +1,12 @@
 ﻿import type { AspectKey, BatchCommentAnalysis } from "../shared/types";
-import { SMARTPHONE_ASPECTS } from "../shared/types";
+import {
+  ASPECT_LABELS_VI,
+  calculateAspectStats,
+  sortAspectStatsByVolume,
+} from "../shared/analysis";
+import type { AspectStats } from "../shared/analysis";
 
-export const ASPECT_LABELS_VI: Record<AspectKey, string> = {
-  SCREEN: "Màn hình",
-  CAMERA: "Camera",
-  BATTERY: "Pin & Sạc",
-  PERFORMANCE: "Hiệu năng",
-  STORAGE: "Bộ nhớ & RAM",
-  DESIGN: "Thiết kế",
-  PRICE: "Giá bán",
-  FEATURES: "Tính năng",
-  GENERAL: "Đánh giá chung",
-  "SER&ACC": "Dịch vụ & Phụ kiện",
-};
-
-interface AspectStats {
-  aspect: AspectKey;
-  positive: number;
-  neutral: number;
-  negative: number;
-  total: number;
-}
+export { ASPECT_LABELS_VI } from "../shared/analysis";
 
 interface Props {
   analyses: BatchCommentAnalysis[];
@@ -29,20 +15,7 @@ interface Props {
 }
 
 export function computeAspectStats(analyses: BatchCommentAnalysis[]): AspectStats[] {
-  return SMARTPHONE_ASPECTS.map((aspect) => {
-    let positive = 0;
-    let neutral = 0;
-    let negative = 0;
-
-    for (const analysis of analyses) {
-      const result = analysis.results.find((item) => item.aspect === aspect);
-      if (result?.sentiment === "Positive") positive += 1;
-      else if (result?.sentiment === "Neutral") neutral += 1;
-      else if (result?.sentiment === "Negative") negative += 1;
-    }
-
-    return { aspect, positive, neutral, negative, total: positive + neutral + negative };
-  }).sort((left, right) => right.total - left.total);
+  return sortAspectStatsByVolume(calculateAspectStats(analyses));
 }
 
 export function AspectBars({ analyses, selectedAspect, onSelectAspect }: Props) {
@@ -51,7 +24,7 @@ export function AspectBars({ analyses, selectedAspect, onSelectAspect }: Props) 
   return (
     <section aria-label="Thống kê cảm xúc theo khía cạnh" style={{ display: "grid", gap: 7 }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 6, color: "#64748b", fontSize: 10 }}>
-        <span>Chọn khía cạnh để lọc review</span>
+        <span>Chọn khía cạnh để xem nhãn dự đoán theo review</span>
         <span aria-label="Chú giải">
           <b style={{ color: "#16a34a" }}>● Tích cực </b>
           <b style={{ color: "#94a3b8" }}>● Trung lập </b>
