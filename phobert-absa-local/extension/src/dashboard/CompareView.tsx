@@ -11,6 +11,8 @@ import {
   calculateSentimentSummary,
   COMPARE_TIE_THRESHOLD,
   compareAspectStats,
+  CONFIDENCE_THRESHOLDS,
+  meetsConfidence,
   netSentimentScore,
   percent,
   SENTIMENT_LABELS_VI,
@@ -25,8 +27,10 @@ import {
   formatSignedPoints,
   hostFromUrl,
   numberFormatter,
+  printReport,
   sentimentClass,
 } from "./format";
+import { RadarChart } from "./RadarChart";
 
 type SentimentFilter = "ALL" | AspectSentimentResult["sentiment"];
 type AspectSortMode = "default" | "delta" | "left" | "right";
@@ -40,15 +44,17 @@ export interface CompareViewProps {
   onSwap: () => void;
   onOpenSingle: (id: string) => void;
   onBackToSingle: () => void;
+  onImportClick: () => void;
 }
 
 function buildCompareCsv(
   left: AnalysisSnapshot,
   right: AnalysisSnapshot,
   rows: AspectComparisonRow[],
+  minConfidence: number,
 ): string {
-  const leftSummary = calculateSentimentSummary(left.result.results);
-  const rightSummary = calculateSentimentSummary(right.result.results);
+  const leftSummary = calculateSentimentSummary(left.result.results, minConfidence);
+  const rightSummary = calculateSentimentSummary(right.result.results, minConfidence);
   const leftNet = netSentimentScore(leftSummary);
   const rightNet = netSentimentScore(rightSummary);
 
@@ -56,6 +62,9 @@ function buildCompareCsv(
     ["Nhóm", "Chỉ số / Khía cạnh", `Máy A: ${left.scrape.productTitle}`, `Máy B: ${right.scrape.productTitle}`, "Chênh lệch (A - B)", "Kết quả"],
     ["Thông tin", "URL nguồn", left.scrape.url, right.scrape.url, "", ""],
     ["Thông tin", "Thời điểm quét", left.capturedAt, right.capturedAt, "", ""],
+    ...(minConfidence > 0
+      ? [["Thông tin", "Ngưỡng độ tin cậy áp dụng", `>= ${Math.round(minConfidence * 100)}%`, `>= ${Math.round(minConfidence * 100)}%`, "", ""]]
+      : []),
     ["Tổng quan", "Tổng bình luận quét", left.result.total_comments, right.result.total_comments, left.result.total_comments - right.result.total_comments, ""],
     ["Tổng quan", "Review sạch", left.result.results.length, right.result.results.length, left.result.results.length - right.result.results.length, ""],
     [
@@ -139,14 +148,22 @@ function filterComments(
   analyses: BatchCommentAnalysis[],
   aspectFilter: AspectKey | "ALL",
   sentimentFilter: SentimentFilter,
+  minConfidence: number,
+  query: string,
 ): BatchCommentAnalysis[] {
+  const normalizedQuery = query.trim().toLocaleLowerCase("vi");
   return analyses.filter((analysis) => {
     const aspectPrediction = aspectFilter === "ALL"
       ? undefined
       : analysis.results.find((prediction) => prediction.aspect === aspectFilter);
-    const applicable = aspectPrediction ? [aspectPrediction] : analysis.results;
-    return sentimentFilter === "ALL"
+    const applicable = (aspectPrediction ? [aspectPrediction] : analysis.results)
+      .filter((prediction) => meetsConfidence(prediction, minConfidence));
+
+    if (applicable.length === 0) return false;
+    const matchesSentiment = sentimentFilter === "ALL"
       || applicable.some((prediction) => prediction.sentiment === sentimentFilter);
+    const matchesQuery = !normalizedQuery || analysis.comment.toLocaleLowerCase("vi").includes(normalizedQuery);
+    return matchesSentiment && matchesQuery;
   });
 }
 
@@ -163,24 +180,35 @@ export function CompareView({
   onSwap,
   onOpenSingle,
   onBackToSingle,
+  onImportClick,
 }: CompareViewProps) {
   const [sortMode, setSortMode] = useState<AspectSortMode>("default");
+  const [minConfidence, setMinConfidence] = useState<number>(0);
   const [aspectFilter, setAspectFilter] = useState<AspectKey | "ALL">("ALL");
   const [sentimentFilter, setSentimentFilter] = useState<SentimentFilter>("ALL");
+  const [query, setQuery] = useState("");
   const [leftReviewLimit, setLeftReviewLimit] = useState(5);
   const [rightReviewLimit, setRightReviewLimit] = useState(5);
 
   const comparisonRows = useMemo(
-    () => (left && right ? compareAspectStats(left.result.results, right.result.results) : []),
-    [left, right],
+    () => (left && right ? compareAspectStats(left.result.results, right.result.results, minConfidence) : []),
+    [left, minConfidence, right],
   );
 
   const leftSummary = useMemo(
-    () => (left ? calculateSentimentSummary(left.result.results) : null),
-    [left],
+    () => (left ? calculateSentimentSummary(left.result.results, minConfidence) : null),
+    [left, minConfidence],
   );
   const rightSummary = useMemo(
-    () => (right ? calculateSentimentSummary(right.result.results) : null),
+    () => (right ? calculateSentimentSummary(right.result.results, minConfidence) : null),
+    [minConfidence, right],
+  );
+  const leftTotalPredictions = useMemo(
+    () => (left ? left.result.results.reduce((sum, item) => sum + item.results.length, 0) : 0),
+    [left],
+  );
+  const rightTotalPredictions = useMemo(
+    () => (right ? right.result.results.reduce((sum, item) => sum + item.results.length, 0) : 0),
     [right],
   );
 
@@ -215,13 +243,13 @@ export function CompareView({
   );
 
   const leftFilteredReviews = useMemo(
-    () => (left ? filterComments(left.result.results, aspectFilter, sentimentFilter) : []),
-    [aspectFilter, left, sentimentFilter],
+    () => (left ? filterComments(left.result.results, aspectFilter, sentimentFilter, minConfidence, query) : []),
+    [aspectFilter, left, minConfidence, query, sentimentFilter],
   );
 
   const rightFilteredReviews = useMemo(
-    () => (right ? filterComments(right.result.results, aspectFilter, sentimentFilter) : []),
-    [aspectFilter, right, sentimentFilter],
+    () => (right ? filterComments(right.result.results, aspectFilter, sentimentFilter, minConfidence, query) : []),
+    [aspectFilter, minConfidence, query, right, sentimentFilter],
   );
 
   if (history.length < 2 || !left || !right || !leftSummary || !rightSummary) {
@@ -232,10 +260,13 @@ export function CompareView({
         <h2>Cần ít nhất 2 phiên phân tích để so sánh</h2>
         <p>
           Dashboard hiện có {history.length} phiên trong lịch sử cục bộ. Hãy mở thêm một trang sản phẩm
-          smartphone khác trong extension và bấm quét để đặt 2 máy cạnh nhau đối chiếu trên cả 10 khía cạnh.
+          smartphone khác trong extension và bấm quét, hoặc nhập tệp JSON đã xuất để đặt 2 máy cạnh nhau đối chiếu trên cả 10 khía cạnh.
         </p>
-        <div style={{ marginTop: 22 }}>
-          <button type="button" className="primary-button" onClick={onBackToSingle}>
+        <div className="empty-actions">
+          <button type="button" className="primary-button" onClick={onImportClick}>
+            ↑ Nhập tệp JSON
+          </button>
+          <button type="button" className="secondary-button" onClick={onBackToSingle}>
             Quay lại xem chi tiết 1 máy
           </button>
         </div>
@@ -350,6 +381,13 @@ export function CompareView({
 
   return (
     <>
+      <div className="print-report-meta">
+        <span><strong>Báo cáo so sánh PhoBERT ABSA</strong> · Xuất lúc {formatDate(new Date().toISOString())}</span>
+        <span>
+          Ngưỡng tin cậy: {minConfidence > 0 ? `≥ ${Math.round(minConfidence * 100)}%` : "Tất cả dự đoán"}
+        </span>
+      </div>
+
       <header className="dashboard-header">
         <div>
           <p className="eyebrow">SO SÁNH TRỰC TIẾP · 2 PHIÊN PHÂN TÍCH</p>
@@ -366,10 +404,17 @@ export function CompareView({
           </button>
           <button
             type="button"
+            className="secondary-button"
+            onClick={() => printReport(`So-sanh-ABSA-${fileName(left.scrape.productTitle)}-vs-${fileName(right.scrape.productTitle)}`)}
+          >
+            Xuất PDF
+          </button>
+          <button
+            type="button"
             className="primary-button"
             onClick={() => downloadFile(
               `so-sanh-${fileName(left.scrape.productTitle)}-vs-${fileName(right.scrape.productTitle)}.csv`,
-              buildCompareCsv(left, right, comparisonRows),
+              buildCompareCsv(left, right, comparisonRows, minConfidence),
               "text/csv;charset=utf-8",
             )}
           >
@@ -466,6 +511,31 @@ export function CompareView({
         )}
       </section>
 
+      <section className="card confidence-bar" aria-label="Bộ lọc độ tin cậy dự đoán">
+        <div className="confidence-bar-info">
+          <strong>Lọc ngưỡng độ tin cậy PhoBERT</strong>
+          <span>
+            Máy A giữ {numberFormatter.format(leftSummary.total)}/{numberFormatter.format(leftTotalPredictions)} ·
+            Máy B giữ {numberFormatter.format(rightSummary.total)}/{numberFormatter.format(rightTotalPredictions)} dự đoán
+          </span>
+        </div>
+        <div className="confidence-pills" role="group" aria-label="Chọn ngưỡng độ tin cậy">
+          {CONFIDENCE_THRESHOLDS.map((threshold) => (
+            <button
+              key={threshold}
+              type="button"
+              className={minConfidence === threshold ? "active" : ""}
+              onClick={() => {
+                setMinConfidence(threshold);
+                resetReviewLimits();
+              }}
+            >
+              {threshold === 0 ? "Tất cả" : `≥ ${Math.round(threshold * 100)}%`}
+            </button>
+          ))}
+        </div>
+      </section>
+
       <section className="insight-grid compare-verdict-grid">
         <section className="card score-card compare-verdict-card">
           <div className="card-heading">
@@ -549,37 +619,47 @@ export function CompareView({
         </section>
       </section>
 
-      <section className="card compare-table-card">
-        <div className="card-heading stacked-heading">
-          <div>
-            <p className="section-kicker">ĐỐI CHIẾU CHỈ SỐ</p>
-            <h3>Bảng tổng quan 2 phiên</h3>
+      <section className="compare-visual-grid">
+        <RadarChart
+          rows={comparisonRows}
+          leftLabel={left.scrape.productTitle}
+          rightLabel={right.scrape.productTitle}
+          activeAspect={aspectFilter}
+          onSelectAspect={handleAspectClick}
+        />
+
+        <section className="card compare-table-card">
+          <div className="card-heading stacked-heading">
+            <div>
+              <p className="section-kicker">ĐỐI CHIẾU CHỈ SỐ</p>
+              <h3>Bảng tổng quan 2 phiên</h3>
+            </div>
+            <div className="legend">
+              <span><i className="legend-dot slot-a" />{left.scrape.productTitle}</span>
+              <span><i className="legend-dot slot-b" />{right.scrape.productTitle}</span>
+            </div>
           </div>
-          <div className="legend">
-            <span><i className="legend-dot slot-a" />{left.scrape.productTitle}</span>
-            <span><i className="legend-dot slot-b" />{right.scrape.productTitle}</span>
-          </div>
-        </div>
-        <div className="compare-table-wrap">
-          <table className="compare-table">
-            <thead>
-              <tr>
-                <th>Chỉ số</th>
-                <th><span className="compare-slot-badge slot-a">A</span> Máy A</th>
-                <th><span className="compare-slot-badge slot-b">B</span> Máy B</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summaryRows.map((row) => (
-                <tr key={row.label}>
-                  <td>{row.label}</td>
-                  <td className={row.winner === "left" ? "winner-a" : ""}>{row.leftText}</td>
-                  <td className={row.winner === "right" ? "winner-b" : ""}>{row.rightText}</td>
+          <div className="compare-table-wrap">
+            <table className="compare-table">
+              <thead>
+                <tr>
+                  <th>Chỉ số</th>
+                  <th><span className="compare-slot-badge slot-a">A</span> Máy A</th>
+                  <th><span className="compare-slot-badge slot-b">B</span> Máy B</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {summaryRows.map((row) => (
+                  <tr key={row.label}>
+                    <td>{row.label}</td>
+                    <td className={row.winner === "left" ? "winner-a" : ""}>{row.leftText}</td>
+                    <td className={row.winner === "right" ? "winner-b" : ""}>{row.rightText}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
       </section>
 
       <section className="card compare-aspects-card">
@@ -694,6 +774,17 @@ export function CompareView({
               <option value="Neutral">Trung tính</option>
               <option value="Negative">Tiêu cực</option>
             </select>
+          </label>
+          <label className="search-field">
+            <span>Tìm nội dung</span>
+            <input
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                resetReviewLimits();
+              }}
+              placeholder="Ví dụ: pin, camera, nóng…"
+            />
           </label>
         </div>
 

@@ -58,3 +58,17 @@ export function csvCell(value: string | number | undefined): string {
   const text = value === undefined ? "" : String(value);
   return `"${text.replace(/"/g, '""')}"`;
 }
+
+export function printReport(suggestedTitle: string): void {
+  const previousTitle = document.title;
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    document.title = previousTitle;
+  };
+  document.title = suggestedTitle;
+  window.addEventListener("afterprint", restore, { once: true });
+  window.setTimeout(restore, 1500);
+  window.print();
+}

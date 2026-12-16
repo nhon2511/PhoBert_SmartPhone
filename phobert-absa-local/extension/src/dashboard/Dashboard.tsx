@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AnalysisSnapshot,
   AspectKey,
@@ -10,6 +10,8 @@ import {
   ASPECT_LABELS_VI,
   calculateAspectStats,
   calculateSentimentSummary,
+  CONFIDENCE_THRESHOLDS,
+  meetsConfidence,
   netSentimentScore,
   percent,
   SENTIMENT_LABELS_VI,
@@ -20,6 +22,8 @@ import {
   clearAnalysisHistory,
   deleteAnalysisSnapshot,
   getAnalysisHistory,
+  importAnalysisSnapshots,
+  parseImportedSnapshots,
 } from "../shared/analysis-history";
 import { CompareView } from "./CompareView";
 import {
@@ -30,11 +34,13 @@ import {
   formatPercent,
   hostFromUrl,
   numberFormatter,
+  printReport,
   sentimentClass,
 } from "./format";
 
 type SentimentFilter = "ALL" | AspectSentimentResult["sentiment"];
 type DashboardViewMode = "single" | "compare";
+type ReviewSortMode = "default" | "confidence-desc" | "confidence-asc" | "most-negative";
 
 function buildCsv(snapshot: AnalysisSnapshot): string {
   const headers = [
@@ -97,6 +103,31 @@ function pickDefaultCounterpart(
   return distinctTitle ?? history.find((item) => item.id !== primary.id) ?? null;
 }
 
+function getReviewConfidence(
+  analysis: BatchCommentAnalysis,
+  aspectFilter: AspectKey | "ALL",
+  minConfidence: number,
+): number {
+  const aspectPrediction = aspectFilter === "ALL"
+    ? undefined
+    : analysis.results.find((prediction) => prediction.aspect === aspectFilter);
+  if (aspectPrediction) {
+    return typeof aspectPrediction.confidence === "number" ? aspectPrediction.confidence : 0;
+  }
+  const qualified = analysis.results.filter((prediction) => meetsConfidence(prediction, minConfidence));
+  const confidences = qualified
+    .map((prediction) => prediction.confidence)
+    .filter((value): value is number => typeof value === "number");
+  if (confidences.length === 0) return 0;
+  return confidences.reduce((sum, value) => sum + value, 0) / confidences.length;
+}
+
+function countNegativePredictions(analysis: BatchCommentAnalysis, minConfidence: number): number {
+  return analysis.results.filter(
+    (prediction) => meetsConfidence(prediction, minConfidence) && prediction.sentiment === "Negative",
+  ).length;
+}
+
 export function Dashboard() {
   const [history, setHistory] = useState<AnalysisSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -105,10 +136,14 @@ export function Dashboard() {
   const [compareRightId, setCompareRightId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [minConfidence, setMinConfidence] = useState<number>(0);
   const [aspectFilter, setAspectFilter] = useState<AspectKey | "ALL">("ALL");
   const [sentimentFilter, setSentimentFilter] = useState<SentimentFilter>("ALL");
+  const [reviewSort, setReviewSort] = useState<ReviewSortMode>("default");
   const [query, setQuery] = useState("");
   const [reviewLimit, setReviewLimit] = useState(20);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -144,13 +179,17 @@ export function Dashboard() {
     return candidate ?? pickDefaultCounterpart(history, compareLeft);
   }, [compareLeft, compareRightId, history]);
   const historyTotals = useMemo(() => countHistory(history), [history]);
-  const aspectStats = useMemo(
-    () => selected ? calculateAspectStats(selected.result.results) : [],
+  const totalPredictions = useMemo(
+    () => (selected ? selected.result.results.reduce((sum, item) => sum + item.results.length, 0) : 0),
     [selected],
   );
+  const aspectStats = useMemo(
+    () => selected ? calculateAspectStats(selected.result.results, minConfidence) : [],
+    [minConfidence, selected],
+  );
   const sentimentSummary = useMemo(
-    () => selected ? calculateSentimentSummary(selected.result.results) : null,
-    [selected],
+    () => selected ? calculateSentimentSummary(selected.result.results, minConfidence) : null,
+    [minConfidence, selected],
   );
   const strongAspects = useMemo(
     () => [...aspectStats]
@@ -167,17 +206,36 @@ export function Dashboard() {
   const filteredReviews = useMemo(() => {
     if (!selected) return [];
     const normalizedQuery = query.trim().toLocaleLowerCase("vi");
-    return selected.result.results.filter((analysis) => {
+    const matching = selected.result.results.filter((analysis) => {
       const aspectPrediction = aspectFilter === "ALL"
         ? undefined
         : analysis.results.find((prediction) => prediction.aspect === aspectFilter);
-      const applicablePredictions = aspectPrediction ? [aspectPrediction] : analysis.results;
+      const applicablePredictions = (aspectPrediction ? [aspectPrediction] : analysis.results)
+        .filter((prediction) => meetsConfidence(prediction, minConfidence));
+      if (applicablePredictions.length === 0) return false;
       const matchesSentiment = sentimentFilter === "ALL"
         || applicablePredictions.some((prediction) => prediction.sentiment === sentimentFilter);
       const matchesQuery = !normalizedQuery || analysis.comment.toLocaleLowerCase("vi").includes(normalizedQuery);
       return matchesSentiment && matchesQuery;
     });
-  }, [aspectFilter, query, selected, sentimentFilter]);
+
+    if (reviewSort === "confidence-desc") {
+      return [...matching].sort(
+        (a, b) => getReviewConfidence(b, aspectFilter, minConfidence) - getReviewConfidence(a, aspectFilter, minConfidence),
+      );
+    }
+    if (reviewSort === "confidence-asc") {
+      return [...matching].sort(
+        (a, b) => getReviewConfidence(a, aspectFilter, minConfidence) - getReviewConfidence(b, aspectFilter, minConfidence),
+      );
+    }
+    if (reviewSort === "most-negative") {
+      return [...matching].sort(
+        (a, b) => countNegativePredictions(b, minConfidence) - countNegativePredictions(a, minConfidence),
+      );
+    }
+    return matching;
+  }, [aspectFilter, minConfidence, query, reviewSort, selected, sentimentFilter]);
 
   function resetReviewLimit() {
     setReviewLimit(20);
@@ -203,10 +261,39 @@ export function Dashboard() {
 
   function selectSnapshot(id: string) {
     setSelectedId(id);
+    setMinConfidence(0);
     setAspectFilter("ALL");
     setSentimentFilter("ALL");
+    setReviewSort("default");
     setQuery("");
     resetReviewLimit();
+  }
+
+  function triggerImport() {
+    fileInputRef.current?.click();
+  }
+
+  async function handleImportFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    try {
+      const imported: AnalysisSnapshot[] = [];
+      for (const file of Array.from(files)) {
+        const text = await file.text();
+        imported.push(...parseImportedSnapshots(text));
+      }
+      const next = await importAnalysisSnapshots(imported);
+      setHistory(next);
+      setError(null);
+      setNotice(`Đã nhập thành công ${imported.length} phiên phân tích từ tệp JSON.`);
+      if (viewMode === "single" && imported[0]) {
+        selectSnapshot(imported[0].id);
+      }
+    } catch (caught) {
+      setNotice(null);
+      setError(caught instanceof Error ? caught.message : "Không thể nhập tệp JSON.");
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
   }
 
   function openCompareWith(primaryId?: string) {
@@ -290,6 +377,18 @@ export function Dashboard() {
           </button>
         </div>
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json,application/json"
+          multiple
+          hidden
+          onChange={(event) => void handleImportFiles(event.target.files)}
+        />
+        <button type="button" className="sidebar-import-button" onClick={triggerImport}>
+          ↑ Nhập JSON
+        </button>
+
         <div className="history-heading">
           <h2>Phiên phân tích</h2>
           {history.length > 0 && (
@@ -348,7 +447,13 @@ export function Dashboard() {
       </aside>
 
       <section className="dashboard-content">
-        {error && <div className="error-banner" role="alert">Không thể tải lịch sử: {error}</div>}
+        {error && <div className="error-banner" role="alert">Không thể thực hiện: {error}</div>}
+        {notice && (
+          <div className="success-banner" role="status">
+            <span>{notice}</span>
+            <button type="button" aria-label="Đóng thông báo" onClick={() => setNotice(null)}>×</button>
+          </div>
+        )}
 
         {viewMode === "compare" ? (
           <CompareView
@@ -360,11 +465,19 @@ export function Dashboard() {
             onSwap={handleSwapCompare}
             onOpenSingle={openSingleFromCompare}
             onBackToSingle={() => setViewMode("single")}
+            onImportClick={triggerImport}
           />
         ) : !selected ? (
-          <EmptyDashboard />
+          <EmptyDashboard onImportClick={triggerImport} />
         ) : (
           <>
+            <div className="print-report-meta">
+              <span><strong>Báo cáo phân tích PhoBERT ABSA</strong> · Xuất lúc {formatDate(new Date().toISOString())}</span>
+              <span>
+                Ngưỡng tin cậy: {minConfidence > 0 ? `≥ ${Math.round(minConfidence * 100)}%` : "Tất cả dự đoán"}
+              </span>
+            </div>
+
             <header className="dashboard-header">
               <div>
                 <p className="eyebrow">PHIÊN ĐANG XEM · {hostFromUrl(selected.scrape.url)}</p>
@@ -387,6 +500,13 @@ export function Dashboard() {
                     So sánh máy này
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => printReport(`Bao-cao-ABSA-${fileName(selected.scrape.productTitle)}`)}
+                >
+                  Xuất PDF
+                </button>
                 <button type="button" className="secondary-button" onClick={() => downloadFile(
                   `${fileName(selected.scrape.productTitle)}-absa.json`,
                   JSON.stringify({ exportedAt: new Date().toISOString(), snapshot: selected }, null, 2),
@@ -405,7 +525,31 @@ export function Dashboard() {
               <MetricCard label="Tổng bình luận quét" value={numberFormatter.format(selected.result.total_comments)} caption="Trước khi lọc spam" icon="◫" />
               <MetricCard label="Review sạch" value={numberFormatter.format(selected.result.results.length)} caption={`${formatPercent(percent(selected.result.results.length, selected.result.total_comments))} dữ liệu đầu vào`} tone="green" icon="✓" />
               <MetricCard label="Spam / nghi ngờ" value={numberFormatter.format(selected.result.spam_count)} caption={`${formatPercent(percent(selected.result.spam_count, selected.result.total_comments), 1)} đã tách riêng`} tone="red" icon="!" />
-              <MetricCard label="Độ tin cậy TB" value={formatPercent((sentimentSummary?.averageConfidence ?? 0) * 100, 1)} caption="Trên toàn bộ dự đoán" tone="blue" icon="◎" />
+              <MetricCard label="Độ tin cậy TB" value={formatPercent((sentimentSummary?.averageConfidence ?? 0) * 100, 1)} caption="Trên các dự đoán đang giữ" tone="blue" icon="◎" />
+            </section>
+
+            <section className="card confidence-bar" aria-label="Bộ lọc độ tin cậy dự đoán">
+              <div className="confidence-bar-info">
+                <strong>Lọc ngưỡng độ tin cậy PhoBERT</strong>
+                <span>
+                  Đang giữ {numberFormatter.format(sentimentSummary?.total ?? 0)} / {numberFormatter.format(totalPredictions)} dự đoán
+                </span>
+              </div>
+              <div className="confidence-pills" role="group" aria-label="Chọn ngưỡng độ tin cậy">
+                {CONFIDENCE_THRESHOLDS.map((threshold) => (
+                  <button
+                    key={threshold}
+                    type="button"
+                    className={minConfidence === threshold ? "active" : ""}
+                    onClick={() => {
+                      setMinConfidence(threshold);
+                      resetReviewLimit();
+                    }}
+                  >
+                    {threshold === 0 ? "Tất cả" : `≥ ${Math.round(threshold * 100)}%`}
+                  </button>
+                ))}
+              </div>
             </section>
 
             <section className="dashboard-grid overview-grid">
@@ -491,6 +635,18 @@ export function Dashboard() {
                     <option value="Negative">Tiêu cực</option>
                   </select>
                 </label>
+                <label>
+                  <span>Sắp xếp</span>
+                  <select value={reviewSort} onChange={(event) => {
+                    setReviewSort(event.target.value as ReviewSortMode);
+                    resetReviewLimit();
+                  }}>
+                    <option value="default">Thứ tự quét</option>
+                    <option value="confidence-desc">Độ tin cậy cao nhất</option>
+                    <option value="confidence-asc">Độ tin cậy thấp nhất</option>
+                    <option value="most-negative">Nhiều khía cạnh tiêu cực</option>
+                  </select>
+                </label>
                 <label className="search-field">
                   <span>Tìm nội dung</span>
                   <input value={query} onChange={(event) => {
@@ -525,7 +681,7 @@ export function Dashboard() {
   );
 }
 
-function EmptyDashboard() {
+function EmptyDashboard({ onImportClick }: { onImportClick: () => void }) {
   return (
     <section className="empty-dashboard">
       <div className="empty-icon">◌</div>
@@ -537,6 +693,11 @@ function EmptyDashboard() {
         <li>Bấm <strong>Quét &amp; Phân tích</strong> trong extension.</li>
         <li>Quay lại Dashboard để xem chi tiết.</li>
       </ol>
+      <div className="empty-actions">
+        <button type="button" className="primary-button" onClick={onImportClick}>
+          ↑ Nhập tệp JSON đã lưu
+        </button>
+      </div>
     </section>
   );
 }
@@ -659,6 +820,7 @@ function ReviewCard({ review, selectedAspect }: { review: BatchCommentAnalysis; 
           {review.results.map((prediction) => (
             <span key={prediction.aspect} className={`prediction-chip ${sentimentClass[prediction.sentiment]}`}>
               {ASPECT_LABELS_VI[prediction.aspect]} · {SENTIMENT_LABELS_VI[prediction.sentiment]}
+              {typeof prediction.confidence === "number" ? ` (${formatPercent(prediction.confidence * 100, 0)})` : ""}
             </span>
           ))}
         </div>
