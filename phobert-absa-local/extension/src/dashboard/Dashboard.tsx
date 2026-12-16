@@ -21,62 +21,20 @@ import {
   deleteAnalysisSnapshot,
   getAnalysisHistory,
 } from "../shared/analysis-history";
+import { CompareView } from "./CompareView";
+import {
+  csvCell,
+  downloadFile,
+  fileName,
+  formatDate,
+  formatPercent,
+  hostFromUrl,
+  numberFormatter,
+  sentimentClass,
+} from "./format";
 
 type SentimentFilter = "ALL" | AspectSentimentResult["sentiment"];
-
-const numberFormatter = new Intl.NumberFormat("vi-VN");
-const dateFormatter = new Intl.DateTimeFormat("vi-VN", {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
-
-const sentimentClass: Record<AspectSentimentResult["sentiment"], string> = {
-  Positive: "positive",
-  Neutral: "neutral",
-  Negative: "negative",
-};
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : dateFormatter.format(date);
-}
-
-function formatPercent(value: number, digits = 0): string {
-  return `${value.toFixed(digits).replace(".", ",")}%`;
-}
-
-function hostFromUrl(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return "Trang đã quét";
-  }
-}
-
-function fileName(value: string): string {
-  const normalized = value.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-  return normalized
-    .replace(/[^a-zA-Z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 56)
-    .toLowerCase() || "absa-report";
-}
-
-function downloadFile(name: string, content: string, type: string): void {
-  const url = URL.createObjectURL(new Blob([content], { type }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-function csvCell(value: string | number | undefined): string {
-  const text = value === undefined ? "" : String(value);
-  return `"${text.replace(/"/g, '""')}"`;
-}
+type DashboardViewMode = "single" | "compare";
 
 function buildCsv(snapshot: AnalysisSnapshot): string {
   const headers = [
@@ -128,9 +86,23 @@ function countHistory(history: AnalysisSnapshot[]) {
   }), { scanned: 0, clean: 0, spam: 0 });
 }
 
+function pickDefaultCounterpart(
+  history: AnalysisSnapshot[],
+  primary: AnalysisSnapshot | null,
+): AnalysisSnapshot | null {
+  if (!primary) return null;
+  const distinctTitle = history.find(
+    (item) => item.id !== primary.id && item.scrape.productTitle.trim() !== primary.scrape.productTitle.trim(),
+  );
+  return distinctTitle ?? history.find((item) => item.id !== primary.id) ?? null;
+}
+
 export function Dashboard() {
   const [history, setHistory] = useState<AnalysisSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<DashboardViewMode>("single");
+  const [compareLeftId, setCompareLeftId] = useState<string | null>(null);
+  const [compareRightId, setCompareRightId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [aspectFilter, setAspectFilter] = useState<AspectKey | "ALL">("ALL");
@@ -163,6 +135,14 @@ export function Dashboard() {
     () => history.find((item) => item.id === selectedId) ?? history[0] ?? null,
     [history, selectedId],
   );
+  const compareLeft = useMemo(
+    () => history.find((item) => item.id === compareLeftId) ?? selected ?? history[0] ?? null,
+    [compareLeftId, history, selected],
+  );
+  const compareRight = useMemo(() => {
+    const candidate = history.find((item) => item.id === compareRightId && item.id !== compareLeft?.id);
+    return candidate ?? pickDefaultCounterpart(history, compareLeft);
+  }, [compareLeft, compareRightId, history]);
   const historyTotals = useMemo(() => countHistory(history), [history]);
   const aspectStats = useMemo(
     () => selected ? calculateAspectStats(selected.result.results) : [],
@@ -208,6 +188,8 @@ export function Dashboard() {
     const next = await deleteAnalysisSnapshot(id);
     setHistory(next);
     if (selectedId === id) setSelectedId(next[0]?.id ?? null);
+    if (compareLeftId === id) setCompareLeftId(null);
+    if (compareRightId === id) setCompareRightId(null);
   }
 
   async function clearHistory() {
@@ -215,6 +197,8 @@ export function Dashboard() {
     await clearAnalysisHistory();
     setHistory([]);
     setSelectedId(null);
+    setCompareLeftId(null);
+    setCompareRightId(null);
   }
 
   function selectSnapshot(id: string) {
@@ -223,6 +207,44 @@ export function Dashboard() {
     setSentimentFilter("ALL");
     setQuery("");
     resetReviewLimit();
+  }
+
+  function openCompareWith(primaryId?: string) {
+    const leftSnapshot = history.find((item) => item.id === (primaryId ?? selected?.id)) ?? history[0] ?? null;
+    const currentRight = history.find((item) => item.id === compareRightId && item.id !== leftSnapshot?.id);
+    const rightSnapshot = currentRight ?? pickDefaultCounterpart(history, leftSnapshot);
+    setCompareLeftId(leftSnapshot?.id ?? null);
+    setCompareRightId(rightSnapshot?.id ?? null);
+    setViewMode("compare");
+  }
+
+  function handleSelectCompareLeft(id: string) {
+    if (id === compareRight?.id) {
+      setCompareLeftId(id);
+      setCompareRightId(compareLeft?.id ?? null);
+      return;
+    }
+    setCompareLeftId(id);
+  }
+
+  function handleSelectCompareRight(id: string) {
+    if (id === compareLeft?.id) {
+      setCompareRightId(id);
+      setCompareLeftId(compareRight?.id ?? null);
+      return;
+    }
+    setCompareRightId(id);
+  }
+
+  function handleSwapCompare() {
+    if (!compareLeft || !compareRight) return;
+    setCompareLeftId(compareRight.id);
+    setCompareRightId(compareLeft.id);
+  }
+
+  function openSingleFromCompare(id: string) {
+    selectSnapshot(id);
+    setViewMode("single");
   }
 
   if (loading) {
@@ -246,6 +268,28 @@ export function Dashboard() {
           <small>{numberFormatter.format(historyTotals.clean)} review sạch · {numberFormatter.format(historyTotals.spam)} spam đã lọc</small>
         </section>
 
+        <div className="mode-switch" role="tablist" aria-label="Chế độ Dashboard">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "single"}
+            className={viewMode === "single" ? "active" : ""}
+            onClick={() => setViewMode("single")}
+          >
+            Chi tiết 1 máy
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "compare"}
+            className={viewMode === "compare" ? "active" : ""}
+            onClick={() => openCompareWith()}
+          >
+            So sánh 2 máy
+            <span className="mode-badge">{history.length < 2 ? `${history.length}/2` : "⇄"}</span>
+          </button>
+        </div>
+
         <div className="history-heading">
           <h2>Phiên phân tích</h2>
           {history.length > 0 && (
@@ -254,20 +298,44 @@ export function Dashboard() {
             </button>
           )}
         </div>
+        {viewMode === "compare" && history.length >= 2 && (
+          <p className="sidebar-compare-hint">Bấm một phiên để gán nhanh làm Máy B</p>
+        )}
 
         <div className="history-list">
           {history.length === 0 ? (
             <div className="history-empty">Chưa có phiên phân tích. Hãy mở extension trên một trang sản phẩm và bấm quét.</div>
           ) : history.map((snapshot) => {
-            const active = snapshot.id === selected?.id;
+            const isSingleActive = viewMode === "single" && snapshot.id === selected?.id;
+            const isCompareLeft = viewMode === "compare" && snapshot.id === compareLeft?.id;
+            const isCompareRight = viewMode === "compare" && snapshot.id === compareRight?.id;
+            const itemClasses = [
+              "history-item",
+              isSingleActive ? "active" : "",
+              isCompareLeft ? "compare-a" : "",
+              isCompareRight ? "compare-b" : "",
+            ].filter(Boolean).join(" ");
+
             return (
               <button
                 type="button"
-                className={`history-item ${active ? "active" : ""}`}
-                onClick={() => selectSnapshot(snapshot.id)}
+                className={itemClasses}
+                onClick={() => {
+                  if (viewMode === "compare") {
+                    if (snapshot.id === compareLeft?.id || snapshot.id === compareRight?.id) return;
+                    if (compareLeft) setCompareLeftId(compareLeft.id);
+                    setCompareRightId(snapshot.id);
+                    return;
+                  }
+                  selectSnapshot(snapshot.id);
+                }}
                 key={snapshot.id}
               >
-                <span className="history-source">{hostFromUrl(snapshot.scrape.url)}</span>
+                <div className="history-item-top">
+                  <span className="history-source">{hostFromUrl(snapshot.scrape.url)}</span>
+                  {isCompareLeft && <span className="compare-slot-badge slot-a">Máy A</span>}
+                  {isCompareRight && <span className="compare-slot-badge slot-b">Máy B</span>}
+                </div>
                 <strong>{snapshot.scrape.productTitle}</strong>
                 <span>{formatDate(snapshot.capturedAt)}</span>
                 <small>{snapshot.result.results.length} sạch · {snapshot.result.spam_count} spam</small>
@@ -282,7 +350,18 @@ export function Dashboard() {
       <section className="dashboard-content">
         {error && <div className="error-banner" role="alert">Không thể tải lịch sử: {error}</div>}
 
-        {!selected ? (
+        {viewMode === "compare" ? (
+          <CompareView
+            history={history}
+            left={compareLeft}
+            right={compareRight}
+            onSelectLeft={handleSelectCompareLeft}
+            onSelectRight={handleSelectCompareRight}
+            onSwap={handleSwapCompare}
+            onOpenSingle={openSingleFromCompare}
+            onBackToSingle={() => setViewMode("single")}
+          />
+        ) : !selected ? (
           <EmptyDashboard />
         ) : (
           <>
@@ -299,6 +378,15 @@ export function Dashboard() {
                 </div>
               </div>
               <div className="header-actions">
+                {history.length >= 2 && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => openCompareWith(selected.id)}
+                  >
+                    So sánh máy này
+                  </button>
+                )}
                 <button type="button" className="secondary-button" onClick={() => downloadFile(
                   `${fileName(selected.scrape.productTitle)}-absa.json`,
                   JSON.stringify({ exportedAt: new Date().toISOString(), snapshot: selected }, null, 2),

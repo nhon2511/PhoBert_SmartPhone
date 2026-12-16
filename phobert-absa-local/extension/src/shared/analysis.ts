@@ -40,6 +40,24 @@ export interface SentimentSummary {
   averageConfidence: number;
 }
 
+export interface AspectComparisonRow {
+  aspect: AspectKey;
+  left: AspectStats;
+  right: AspectStats;
+  leftNetScore: number;
+  rightNetScore: number;
+  deltaNetScore: number;
+  leftPositiveRate: number;
+  rightPositiveRate: number;
+  leftNeutralRate: number;
+  rightNeutralRate: number;
+  leftNegativeRate: number;
+  rightNegativeRate: number;
+  winner: "left" | "right" | "tie";
+}
+
+export const COMPARE_TIE_THRESHOLD = 0.5;
+
 export function percent(value: number, total: number, digits = 0): number {
   if (!total) return 0;
   const factor = 10 ** digits;
@@ -99,4 +117,45 @@ export function netSentimentScore(stats: Pick<AspectStats, "positive" | "negativ
 
 export function sortAspectStatsByVolume(stats: AspectStats[]): AspectStats[] {
   return [...stats].sort((left, right) => right.total - left.total);
+}
+
+/**
+ * Compares two sets of comment analyses side-by-side across all 10 smartphone
+ * aspects using net sentiment score (`positive% - negative%`) to determine lead.
+ */
+export function compareAspectStats(
+  leftAnalyses: BatchCommentAnalysis[],
+  rightAnalyses: BatchCommentAnalysis[],
+): AspectComparisonRow[] {
+  const leftStats = calculateAspectStats(leftAnalyses);
+  const rightStats = calculateAspectStats(rightAnalyses);
+
+  return SMARTPHONE_ASPECTS.map((aspect, index) => {
+    const left = leftStats[index] ?? { aspect, positive: 0, neutral: 0, negative: 0, total: 0 };
+    const right = rightStats[index] ?? { aspect, positive: 0, neutral: 0, negative: 0, total: 0 };
+    const leftNetScore = netSentimentScore(left);
+    const rightNetScore = netSentimentScore(right);
+    const deltaNetScore = leftNetScore - rightNetScore;
+    const winner: AspectComparisonRow["winner"] = Math.abs(deltaNetScore) < COMPARE_TIE_THRESHOLD
+      ? "tie"
+      : deltaNetScore > 0
+        ? "left"
+        : "right";
+
+    return {
+      aspect,
+      left,
+      right,
+      leftNetScore,
+      rightNetScore,
+      deltaNetScore,
+      leftPositiveRate: percent(left.positive, left.total, 1),
+      rightPositiveRate: percent(right.positive, right.total, 1),
+      leftNeutralRate: percent(left.neutral, left.total, 1),
+      rightNeutralRate: percent(right.neutral, right.total, 1),
+      leftNegativeRate: percent(left.negative, left.total, 1),
+      rightNegativeRate: percent(right.negative, right.total, 1),
+      winner,
+    };
+  });
 }
