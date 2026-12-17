@@ -3,8 +3,11 @@
 venv/
 env/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+.ruff_cache/
 
 # Secrets
 .env
@@ -16,6 +19,9 @@ node_modules/
 dist/
 build/
 .next/
+*.log
+*.tsbuildinfo
+.vite/
 
 # IDE
 .vscode/
@@ -29,6 +35,9 @@ build/
 *.onnx
 pytorch_model.bin
 checkpoint-*/
+*.joblib
+*.pkl
+*.pickle
 
 # OS
 .DS_Store
